@@ -669,11 +669,12 @@ backup_btrfs_recover_received_loaded(){
 # all three stays on the caller's stderr (the plugin log), as before.
 backup_btrfs_send_receive(){
   local dest=$1 snap=$2 parent=${3:-}
-  local -a send_args=(send)
+  # -q: only errors (no "At subvol ..." line per subvolume in the log).
+  local -a send_args=(send -q)
   [[ -n "$parent" ]] && send_args+=(-p "$parent")
   "$BTRFS_BIN" "${send_args[@]}" "$snap" \
     | "$PHP_BIN" "$SP_PLUGIN_DIR/backup/send-stream-filter.php" \
-    | "$BTRFS_BIN" receive "$dest"
+    | "$BTRFS_BIN" receive -q "$dest"
 }
 
 backup_btrfs_stream_loaded_tx(){

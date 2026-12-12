@@ -29,6 +29,10 @@ sp_private_dir "$RUNTIME_DIR" || exit 1
 sp_private_dir "$LOCK_DIR" || exit 1
 
 action_log(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true; logger -t storage.policy -- "$*" 2>/dev/null || true; }
+# A condition that lasts (client down, pool over the limit...) is logged and
+# notified when it starts and when it ends, not on every check.
+state_begin(){ local key=$1; shift; [[ -e "$RUNTIME_DIR/state-$key" ]] && return 1; : > "$RUNTIME_DIR/state-$key"; action_log "$*"; return 0; }
+state_end(){ local key=$1; shift; [[ -e "$RUNTIME_DIR/state-$key" ]] || return 0; rm -f -- "$RUNTIME_DIR/state-$key"; (( $# == 0 )) || action_log "$*"; }
 controller_lock(){ exec 8>"$CONTROLLER_LOCK_FILE" || return 1; flock -n 8; }
 # Backups can run for hours, so they hold their own lock instead of the controller
 # lock: cache and torrent checks keep running on every tick during a backup.
@@ -119,28 +123,36 @@ controller_scheduled_tick() {
   # The torrent-pool emergency does not touch the ARRAY: it is evaluated even
   # while the mover runs.
   if (( torrent_due == 1 )); then
-    if torrent_pct=$($TORRENT_POLICY_BIN pool-percent); then
+    if torrent_pct=$("$TORRENT_POLICY_BIN" pool-percent 2>/dev/null); then
       [[ "$torrent_pct" =~ ^[0-9]+$ ]] || torrent_check_ok=0
       if (( torrent_check_ok == 1 )); then
+        state_end torrent-pool-unknown "Torrent pool usage is available again (${torrent_pct}%)."
         printf '%s\n' "$torrent_pct" > "$RUNTIME_DIR/last-torrent-percent"
         if (( torrent_pct >= ${TORRENT_EMERGENCY_PERCENT:-85} )); then
           printf '%s\n' "$torrent_pct" > "$RUNTIME_DIR/torrent-emergency"
-          action_log "Torrent pool emergency threshold reached: ${torrent_pct}%."
-          sp_notify warning 'Torrent pool nearly full' "Torrent pool usage is ${torrent_pct}%." torrent-pool-emergency
-          if [[ "${TORRENT_EMERGENCY_ACTION:-pause-incomplete}" == "pause-incomplete" ]] && ! "$TORRENT_POLICY_BIN" pause-incomplete; then
-            action_log 'Failed to pause one or more incomplete torrents during emergency handling.'
-            sp_notify alert 'Torrent emergency action failed' 'Could not pause all incomplete torrents.' torrent-emergency-action-failed
-            torrent_check_ok=0
+          if state_begin torrent-emergency "Torrent pool emergency threshold reached: ${torrent_pct}% (limit ${TORRENT_EMERGENCY_PERCENT:-85}%)."; then
+            sp_notify warning 'Torrent pool nearly full' "Torrent pool usage is ${torrent_pct}%." torrent-pool-emergency
+          fi
+          if [[ "${TORRENT_EMERGENCY_ACTION:-pause-incomplete}" == "pause-incomplete" ]]; then
+            if "$TORRENT_POLICY_BIN" pause-incomplete 2>/dev/null; then
+              state_end torrent-pause-failed 'Pausing incomplete torrents works again.'
+            else
+              state_begin torrent-pause-failed 'Failed to pause one or more incomplete torrents during emergency handling; retrying on every check.' \
+                && sp_notify alert 'Torrent emergency action failed' 'Could not pause all incomplete torrents.' torrent-emergency-action-failed
+              torrent_check_ok=0
+            fi
           fi
         else
           rm -f -- "$RUNTIME_DIR/torrent-emergency"
+          state_end torrent-emergency "Torrent pool back below the emergency threshold: ${torrent_pct}%."
+          state_end torrent-pause-failed
           controller_torrent_resume "$torrent_pct"
         fi
       fi
     else
       torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-percent"
-      action_log 'Torrent pool cached usage unavailable; emergency threshold not evaluated.'
-      sp_notify warning 'Torrent pool state unavailable' 'Unraid cached pool usage could not be read.' torrent-pool-state-failed
+      state_begin torrent-pool-unknown "Torrent pool ${TORRENT_POOL:-?} usage is not available in Unraid's state; the emergency threshold is not evaluated until it is." \
+        && sp_notify warning 'Torrent pool state unavailable' 'Unraid cached pool usage could not be read.' torrent-pool-state-failed
     fi
   fi
 
@@ -149,7 +161,14 @@ controller_scheduled_tick() {
   if [[ -e "$TORRENT_ARRAY_EVENT_FILE" ]] && ! sp_lock_busy "$TORRENT_JOB_LOCK_FILE"; then rm -f -- "$TORRENT_ARRAY_EVENT_FILE"; action_log 'Detected published torrent archive since previous controller cycle.'; fi
 
   if sp_bool_yes "${CACHE_ENABLED:-yes}"; then
-    if ! "$CACHE_POLICY_BIN" check; then action_log 'Cache policy check failed; cached usage remains unknown and will retry.'; sp_notify alert 'Cache policy failed' 'The cached pool threshold check failed.' cache-policy-failed; fi
+    local cache_err
+    if cache_err=$("$CACHE_POLICY_BIN" check 2>&1 >/dev/null); then
+      state_end cache-failed 'Cache policy check works again.'
+    else
+      cache_err=$(printf '%s' "$cache_err" | tail -n1 | sed 's/^storage\.policy: //')
+      state_begin cache-failed "Cache policy check failed${cache_err:+: $cache_err}; retrying on every check." \
+        && sp_notify alert 'Cache policy failed' "${cache_err:-The cached pool threshold check failed.}" cache-policy-failed
+    fi
     # A mover started by the cache policy runs detached; ARRAY jobs wait for it.
     controller_mover_guard && return 0
   else
@@ -162,7 +181,7 @@ controller_scheduled_tick() {
   if (( backup_running == 0 )) && sp_bool_yes "${BACKUP_ENABLED:-yes}" && "$BACKUP_POLICY_BIN" force-due "$now"; then backup_force=1; fi
 
   if (( torrent_due == 1 )); then
-    if ready=$($TORRENT_POLICY_BIN ready-count); then
+    if ready=$("$TORRENT_POLICY_BIN" ready-count 2>/dev/null); then
       if [[ "$ready" =~ ^[0-9]+$ ]]; then
         printf '%s\n' "$ready" > "$RUNTIME_DIR/last-torrent-ready"
         # The archive job runs detached; a mover waiting for it goes first.
@@ -178,10 +197,11 @@ controller_scheduled_tick() {
           fi
         fi
       else torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-ready"; fi
+      state_end torrent-client-failed 'Torrent client is reachable again.'
     else
       torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-ready"
-      action_log 'Torrent client state query failed; readiness remains unknown and will retry.'
-      sp_notify warning 'Torrent client state unavailable' 'Could not read torrent client state.' torrent-client-state-failed
+      state_begin torrent-client-failed 'Cannot read the torrent client state (client down or wrong address/password); retrying on every check.' \
+        && sp_notify warning 'Torrent client state unavailable' 'Could not read torrent client state.' torrent-client-state-failed
     fi
     if (( torrent_check_ok == 1 )); then sp_state_write_atomic "$RUNTIME_DIR/last-torrent-check" "$now" || true; else archive_rc=1; fi
   fi
@@ -235,11 +255,12 @@ controller_torrent_resume(){
 controller_torrent_release(){
   local reason=$1 resumed
   [[ -s "$TORRENT_EMERGENCY_PAUSED_FILE" ]] || return 0
-  if resumed=$("$TORRENT_POLICY_BIN" resume-paused); then
+  if resumed=$("$TORRENT_POLICY_BIN" resume-paused 2>/dev/null); then
+    state_end torrent-resume-failed
     action_log "${reason}: resumed ${resumed} torrent(s) paused by the emergency action."
   else
-    action_log 'Failed to resume torrents paused by the emergency action; will retry.'
-    sp_notify warning 'Torrent resume failed' 'Torrents paused by the emergency action could not be resumed.' torrent-resume-failed
+    state_begin torrent-resume-failed 'Failed to resume torrents paused by the emergency action; retrying on every check.' \
+      && sp_notify warning 'Torrent resume failed' 'Torrents paused by the emergency action could not be resumed.' torrent-resume-failed
   fi
 }
 
@@ -324,7 +345,7 @@ controller_backup_keep_log(){
   mv -f -- "$tmp" "$SP_PERSISTENT_LOG_DIR/last-backup.log" 2>/dev/null || rm -f -- "$tmp"
 }
 controller_prune_now(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_mover_guard && { sp_die 'mover is active; prune deferred'; return 3; }; controller_job_signals; "$BACKUP_POLICY_BIN" prune-now; }
-controller_list_backups(){ controller_manual_array_gate || return $?; "$BACKUP_POLICY_BIN" list-backups; }
+controller_list_backups(){ controller_manual_array_gate || return $?; "$BACKUP_POLICY_BIN" list-backups "$@"; }
 controller_delete_generation(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; "$BACKUP_POLICY_BIN" delete-generation "$@"; }
 # Restore holds the backup lock: no backup or clean-up changes the backups
 # while they are read, and an array stop interrupts it like a backup.
@@ -517,7 +538,7 @@ controller_status() {
 case "${1:-tick}" in
   tick) controller_scheduled_tick;; backup-scheduled) controller_backup_scheduled;; archive-scheduled) controller_archive_scheduled;; maintenance) controller_maintenance_now;; archive-now) controller_archive_now;; backup-now) controller_backup_now;; prune-now) controller_prune_now;;
   array-stopping) controller_array_stopping_event;;
-  list-backups) controller_list_backups;; delete-generation) shift; controller_delete_generation "$@";; restore) shift; controller_restore "$@";;
+  list-backups) shift; controller_list_backups "$@";; delete-generation) shift; controller_delete_generation "$@";; restore) shift; controller_restore "$@";;
   init-target) controller_init_target;; check-target) controller_check_target;; init-repository) controller_init_repository;; check-repository) controller_check_repository;; install-restic) controller_install_restic;; status) controller_status;;
   *) sp_die "usage: $0 [tick|backup-scheduled|archive-scheduled|array-stopping|maintenance|archive-now|backup-now|prune-now|init-target|check-target|init-repository|check-repository|install-restic|status]"; exit 2;;
 esac

@@ -63,7 +63,7 @@ ARCHIVED_COUNT=0
 torrent_load_list() {
   local raw n i
   local -a f=()
-  raw=$("$TORRENT_CLIENT_BIN" list) || { sp_torrent_log "Failed to query torrent client state."; return 1; }
+  raw=$("$TORRENT_CLIENT_BIN" list) || { printf 'storage.policy: failed to query torrent client state\n' >&2; return 1; }
   mapfile -d '' f < <(printf '%s' "$raw" | REQ="${TORRENT_REQUIRED_RATIO:-1.0}" "$PHP_BIN" -r '
     $a=json_decode(stream_get_contents(STDIN),true); if(!is_array($a)) exit(2);
     $req=(float)getenv("REQ");
@@ -78,7 +78,7 @@ torrent_load_list() {
   ')
   n=${#f[@]}
   if (( n == 0 )) || [[ "${f[n-1]}" != END ]] || (( (n-1) % 8 != 0 )); then
-    sp_torrent_log "Failed to parse torrent client state."
+    printf 'storage.policy: failed to parse torrent client state\n' >&2
     return 1
   fi
   T_ID=(); T_NAME=(); T_CAT=(); T_SRC=(); T_DONE=(); T_RATIO_OK=(); T_AT=(); T_PAUSED=(); T_INDEX=()

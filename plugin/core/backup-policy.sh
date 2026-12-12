@@ -870,7 +870,12 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     init-target|init-repository) backup_target_init;;
     check-target|check-repository) backup_target_check;;
     prune-now) backup_prune_now "${2:-$(date +%s)}";;
-    list-backups) backup_backend_list_cache && cat -- "$BACKUP_LIST_CACHE";;
+    # A summary by default (it lands in the log when run from the page);
+    # --json prints the listing itself.
+    list-backups)
+      backup_backend_list_cache || exit 1
+      if [[ "${2:-}" == --json ]]; then cat -- "$BACKUP_LIST_CACHE"
+      else "$PHP_BIN" -r '$j=json_decode(file_get_contents($argv[1]),true); $n=0; foreach($j["sources"] as $s) $n+=count($s["generations"]); printf("storage.policy: %d backup(s) of %d source(s) on %s\n",$n,count($j["sources"]),$j["root"]);' -- "$BACKUP_LIST_CACHE"; fi;;
     delete-generation) backup_backend_delete_generation "${2:-}" "${3:-}";;
     restore) backup_backend_restore "${2:-}" "${3:-}" "${4:-}" "${5:-}";;
     event-due) backup_due_for_event "${2:-$(date +%s)}";;

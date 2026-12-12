@@ -1,5 +1,11 @@
 # Changelog
 
+### 2026.12.12.5
+- Quiet log in normal operation: a lasting condition (torrent pool over the emergency limit, torrent client unreachable, pool usage unavailable, cache check failing, pausing or resuming torrents failing) is logged and notified once when it starts and once when it ends, instead of on every check (every 5 minutes for torrents) and every 30 minutes as a notification.
+- Backups and restores no longer write a line per subvolume ("At subvol ...", "At snapshot ...") to the log; btrfs errors are still logged.
+- "Refresh list" logs one summary line instead of the whole listing; `controller list-backups --json` prints the listing.
+- Tests no longer write to the host's syslog (logger is replaced inside the sandbox).
+
 ### 2026.12.12.4
 - New Restore tab: every stored backup per source with date, contents and "latest" / "base for next backup" tags. Restore a whole backup or one folder or file into a new folder on any mounted pool or array disk (the original pool, another pool or a new disk); on Btrfs the pool layout is rebuilt with writable subvolumes, elsewhere files are copied with owners, permissions, ACLs and xattrs. Nothing existing is overwritten; work happens in a .storage-policy-partial folder that is renamed when complete. Runs in the background with a log on flash and an Unraid notification.
 - Delete a single backup (two clicks). The base of the next incremental backup is protected.

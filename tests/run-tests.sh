@@ -37,7 +37,10 @@ fi
 rm -f "$MOVER_PID_FILE"
 EOF
   printf '#!/bin/bash\necho "$*" >> /tmp/sp-test/notify.calls\n' > "$T/bin/notify"
-  chmod +x "$T/bin/mover" "$T/bin/notify"
+  # The plugin logs through logger(1): keep the tests out of the real syslog.
+  printf '#!/bin/bash\nwhile [[ "${1:-}" == -* ]]; do [[ "$1" == -- ]] && { shift; break; }; shift 2; done\necho "$*" >> /tmp/sp-test/syslog\n' > "$T/bin/logger"
+  chmod +x "$T/bin/mover" "$T/bin/notify" "$T/bin/logger"
+  case ":$PATH:" in *":$T/bin:"*) ;; *) export PATH="$T/bin:$PATH";; esac
   write_cfg
 }
 # disks_ini SSD_FREE TORRENT_FREE DISK1_SPUNDOWN (sizes: 1000000)
@@ -313,17 +316,17 @@ TORRENT_ENABLED=\"no\"" write_cfg
   G=$T/mnt/disk1/backup/p1/$(newest_gen p1)
   check "incremental: new file present" cmp -s "$T/mnt/pool/share/new.bin" "$G/root/share/new.bin"
   check "incremental: new xattr value" cmp -s <(getfattr -n user.wine.sd --only-values "$T/mnt/pool/appdata/app/config.txt") <(getfattr -n user.wine.sd --only-values "$G/root/appdata/app/config.txt")
-  check "incremental: was sent with a parent" bash -c "grep -q 'At snapshot root' '$T/bk.out'"
+  check "incremental: no per-subvolume chatter in the log" bash -c "! grep -q '^At \(subvol\|snapshot\)' '$T/bk.out'"
   check "source keeps one parent snapshot per member" test "$(btrfs subvolume list -o "$T/mnt/pool/.snapshots/storage.policy" 2>/dev/null | wc -l; ls "$T/mnt/pool/.snapshots/storage.policy" | wc -l)" != ""
   check "source snapshot namespace holds one generation" test "$(ls "$T/mnt/pool/.snapshots/storage.policy" | wc -l)" = 1
 
   # one source failing must not stop the other (receive fails for p2 only)
-  cat > "$T/bin/btrfs" <<'EOF'
+  mkdir -p "$T/wrap"; cat > "$T/wrap/btrfs" <<'EOF'
 #!/bin/bash
-if [[ "$1" == receive && "$2" == */incoming/p2-* ]]; then cat >/dev/null; echo "ERROR: injected receive failure" >&2; exit 1; fi
+if [[ "$1" == receive && "${*: -1}" == */incoming/p2-* ]]; then cat >/dev/null; echo "ERROR: injected receive failure" >&2; exit 1; fi
 exec /sbin/btrfs "$@"
 EOF
-  chmod +x "$T/bin/btrfs"; export BTRFS_BIN=$T/bin/btrfs
+  chmod +x "$T/wrap/btrfs"; export BTRFS_BIN=$T/wrap/btrfs
   echo more >> "$T/mnt/pool2/file2.txt"; echo more >> "$T/mnt/pool/appdata/app/config.txt"
   backup_now; rc=$?
   check "p2 receive fails: run reports failure" test "$rc" -ne 0
@@ -359,12 +362,12 @@ EOF
   check "swap2 becomes active swap: rc 0" test "$rc" = 0 || tail -n 15 "$T/bk.out" | sed 's/^/        out| /'
   check "swap2 dropped from the new generation" bash -c "! grep -q swap2 '$T/mnt/disk1/backup/p1/$(newest_gen p1)/manifest.json'"
   # array stop interrupts a running backup; the next run recovers
-  cat > "$T/bin/btrfs" <<'EOF'
+  mkdir -p "$T/wrap"; cat > "$T/wrap/btrfs" <<'EOF'
 #!/bin/bash
 if [[ "$1" == receive ]]; then sleep 4; fi
 exec /sbin/btrfs "$@"
 EOF
-  chmod +x "$T/bin/btrfs"; export BTRFS_BIN=$T/bin/btrfs
+  chmod +x "$T/wrap/btrfs"; export BTRFS_BIN=$T/wrap/btrfs
   dd if=/dev/urandom of="$T/mnt/pool/share/big2.bin" bs=1M count=10 status=none
   sleep 1.1; "$P/scripts/controller" backup-now > "$T/bk-int.out" 2>&1 &
   bk=$!; sleep 2.5
@@ -378,10 +381,11 @@ EOF
   check "after interruption: big2 present" cmp -s "$T/mnt/pool/share/big2.bin" "$T/mnt/disk1/backup/p1/$(newest_gen p1)/root/share/big2.bin"
   check "after interruption: no leftover staging" test -z "$(ls "$T/mnt/disk1/backup/.storage-policy/incoming")"
   # ---- list / delete / restore ------------------------------------------
-  out=$("$P/scripts/controller" list-backups 2>"$T/err"); rc=$?
+  out=$("$P/scripts/controller" list-backups --json 2>"$T/err"); rc=$?
   check "list-backups: rc 0" test "$rc" = 0
   check "list-backups: JSON lists p1 and p2" php -r '$j=json_decode($argv[1],true); $n=array_column($j["sources"],"name"); exit(in_array("p1",$n)&&in_array("p2",$n)?0:1);' "$out"
   check "list-backups: cache written" test -s "$T/state/backups.json"
+  check "list-backups without --json: one summary line" bash -c "[[ \$('$P/scripts/controller' list-backups | wc -l) -eq 1 ]] && '$P/scripts/controller' list-backups | grep -q 'backup(s) of 2 source(s)'"
   check "list-backups: newest p1 marked protected" php -r '$j=json_decode($argv[1],true); foreach($j["sources"] as $s) if($s["name"]==="p1") exit($s["generations"][0]["protected"]&&$s["generations"][0]["newest"]?0:1); exit(1);' "$out"
   check "list-backups: whole-pool members include domains/vm1" php -r '$j=json_decode($argv[1],true); foreach($j["sources"] as $s) if($s["name"]==="p1") exit(in_array("domains/vm1",array_column($s["generations"][0]["members"],"path"))?0:1); exit(1);' "$out"
   NEW=$(newest_gen p1)
@@ -461,12 +465,25 @@ section_emergency(){
   check "emergency: seeding torrent untouched" test "$(qbt_state $H3)" = uploading
   check "emergency: recorded only the one it paused" test "$(cat "$T/state/torrent-emergency-paused")" = $H1
   check "emergency: notification" grep -q 'Torrent pool nearly full' "$T/notify.calls"
+  rm -f "$T/rt/last-controller-tick" "$T/rt/last-torrent-check"; "$P/scripts/controller" tick
+  check "emergency lasting: logged once" test "$(grep -c 'emergency threshold reached' "$T/rt/storage-policy.log")" = 1
+  check "emergency lasting: notified once" test "$(grep -c 'Torrent pool nearly full' "$T/notify.calls")" = 1
+  check "logs go to the sandbox syslog, not the host's" grep -q 'emergency threshold reached' "$T/syslog"
   check "emergency: last action recorded" grep -q 'paused 1 download' "$T/state/last-action-torrent"
   disks_ini 400000 300000 1; rm -f "$T/rt/last-controller-tick" "$T/rt/last-torrent-check"
   "$P/scripts/controller" tick
   check "drained: paused torrent resumed" test "$(qbt_state $H1)" = downloading
   check "drained: user-paused torrent left paused" test "$(qbt_state $H2)" = stoppedDL
   check "drained: record cleared" test ! -e "$T/state/torrent-emergency-paused"
+  check "drained: end of emergency logged" grep -q 'back below the emergency threshold' "$T/rt/storage-policy.log"
+  # client down for several checks: one message when it fails, one when it is back
+  pkill -f "127.0.0.1:1808[0]"; sleep 0.3
+  for _ in 1 2 3; do rm -f "$T/rt/last-controller-tick" "$T/rt/last-torrent-check"; "$P/scripts/controller" tick; done
+  check "client down for 3 checks: logged once" test "$(grep -c 'Cannot read the torrent client state' "$T/rt/storage-policy.log")" = 1
+  check "client down: notified once" test "$(grep -c 'Torrent client state unavailable' "$T/notify.calls")" = 1
+  start_qbt "$(cat "$T/qbt-state.json")" >/dev/null
+  rm -f "$T/rt/last-controller-tick" "$T/rt/last-torrent-check"; "$P/scripts/controller" tick
+  check "client back: recovery logged" grep -q 'Torrent client is reachable again' "$T/rt/storage-policy.log"
 }
 
 section_controller(){
