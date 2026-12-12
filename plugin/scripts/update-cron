@@ -1,0 +1,40 @@
+#!/bin/bash
+# Writes the controller cron fragment from CONTROLLER_INTERVAL_MINUTES and asks
+# Unraid to reload cron when it changed.
+#
+# The tick runs every gcd(interval, 60) minutes: for intervals that divide the
+# hour (5, 10, 15, 30, 60...) cron fires exactly once per interval; any other
+# interval (7, 45...) keeps a step that never drifts across the hour boundary
+# and the controller cadence gate skips the ticks in between.
+set -uo pipefail
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+export SP_PLUGIN_DIR=${SP_PLUGIN_DIR:-$PLUGIN_DIR}
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/common.sh"
+SP_CRON_FILE=${SP_CRON_FILE:-/boot/config/plugins/storage.policy/storage.policy.cron}
+UPDATE_CRON_BIN=${UPDATE_CRON_BIN:-/usr/local/sbin/update_cron}
+TICK_CMD='/usr/local/emhttp/plugins/storage.policy/scripts/controller tick >/dev/null 2>&1'
+
+interval=5
+if sp_load_config 2>/dev/null; then interval=${CONTROLLER_INTERVAL_MINUTES:-5}; fi
+[[ "$interval" =~ ^[0-9]+$ ]] && (( interval >= 1 && interval <= 60 )) || interval=1
+
+gcd(){ local a=$1 b=$2 t; while (( b > 0 )); do t=$((a % b)); a=$b; b=$t; done; printf '%s\n' "$a"; }
+step=$(gcd "$interval" 60)
+case "$step" in
+  1) schedule='* * * * *';;
+  60) schedule='0 * * * *';;
+  *) schedule="*/$step * * * *";;
+esac
+line="$schedule $TICK_CMD"
+
+if [[ -r "$SP_CRON_FILE" ]] && [[ "$(cat -- "$SP_CRON_FILE")" == "$line" ]]; then
+  exit 0
+fi
+tmp="$SP_CRON_FILE.tmp.$$"
+printf '%s\n' "$line" > "$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$SP_CRON_FILE" || { rm -f -- "$tmp"; sp_die "cannot write $SP_CRON_FILE"; exit 1; }
+if [[ "${1:-}" != --no-reload && -x "$UPDATE_CRON_BIN" ]]; then
+  "$UPDATE_CRON_BIN" >/dev/null 2>&1 || true
+fi
+printf 'storage.policy: controller tick scheduled as "%s" (interval %s min)\n' "$schedule" "$interval"

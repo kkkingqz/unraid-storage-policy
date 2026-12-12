@@ -1,0 +1,3 @@
+ID="qbittorrent"
+LABEL="qBittorrent"
+SCRIPT="qbittorrent.sh"

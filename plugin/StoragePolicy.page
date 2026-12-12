@@ -1,0 +1,887 @@
+Menu="OtherSettings"
+Title="Storage Policy"
+Tag="database"
+Markdown="false"
+---
+<?php
+require_once "$docroot/plugins/storage.policy/include/ui.php";
+$cfg = sp_ui_config($docroot);
+$status = sp_ui_controller_status();
+$snap = sp_ui_snapshot($docroot, $cfg, $status);
+$h = static fn($x) => htmlspecialchars((string)$x, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$v = static fn($key, $fallback = '') => array_key_exists($key, $cfg) ? $cfg[$key] : $fallback;
+$csrf = $var['csrf_token'] ?? '';
+$pools = sp_ui_pools();
+$btrfsDisks = sp_ui_btrfs_data_disks();
+$torrentPasswordSet = trim((string)$v('TORRENT_PASSWORD')) !== '';
+$resticPasswordSet = trim((string)$v('RESTIC_PASSWORD')) !== '';
+$readTail = static function ($file, $lines) {
+    if (!is_readable($file)) return null;
+    $all = @file($file, FILE_IGNORE_NEW_LINES);
+    return is_array($all) ? implode("\n", array_slice($all, -$lines)) : null;
+};
+$logLive = $readTail(SP_RUNTIME_DIR.'/storage-policy.log', 300);
+$logBackup = $readTail(SP_CFG_DIR.'/logs/last-backup.log', 2000);
+$logFailed = $readTail(SP_CFG_DIR.'/logs/last-failed-backup.log', 2000);
+
+// Field helpers. Every control keeps the config key as its name: the form is
+// saved by Unraid's /update.php and checked by include/validate-settings.php.
+$row = static function ($label, $help, $control, $attrs = '') {
+    return '<div class="sp-row"'.$attrs.'><div class="sp-row-label"><label>'.$label.'</label>'.($help !== '' ? '<p>'.$help.'</p>' : '').'</div><div class="sp-row-control">'.$control.'</div></div>';
+};
+$seg = static function ($name, array $options) use ($v, $h) {
+    $cur = (string)$v($name);
+    if (!array_key_exists($cur, $options)) $cur = (string)array_key_first($options);
+    $out = '<div class="sp-seg" role="radiogroup">';
+    foreach ($options as $value => $label) {
+        $id = 'sp-'.strtolower($name).'-'.preg_replace('/[^a-z0-9]+/', '-', strtolower((string)$value));
+        $out .= '<input type="radio" id="'.$id.'" name="'.$h($name).'" value="'.$h($value).'"'.($cur === (string)$value ? ' checked' : '').'><label for="'.$id.'">'.$h($label).'</label>';
+    }
+    return $out.'</div>';
+};
+$text = static function ($name, $placeholder = '', $extra = '') use ($v, $h) {
+    return '<input type="text" class="sp-input" id="sp-'.strtolower($name).'" name="'.$h($name).'" value="'.$h($v($name)).'" placeholder="'.$h($placeholder).'" spellcheck="false" autocomplete="off"'.$extra.'>';
+};
+$num = static function ($name, $unit, $min, $max = null, $step = null) use ($v, $h) {
+    return '<span class="sp-num"><input type="number" class="sp-input" id="sp-'.strtolower($name).'" name="'.$h($name).'" value="'.$h($v($name)).'" min="'.$min.'"'.($max !== null ? ' max="'.$max.'"' : '').($step !== null ? ' step="'.$step.'"' : '').'>'.($unit !== '' ? '<span class="sp-unit">'.$h($unit).'</span>' : '').'</span>';
+};
+// Pool chooser: only pools that exist; a configured name that does not exist
+// is kept (marked) so saving does not silently change it.
+$poolSelect = static function ($name, array $pools) use ($v, $h) {
+    $cur = sp_ui_resolve_pool((string)$v($name));
+    $out = '<select class="sp-input" id="sp-'.strtolower($name).'" name="'.$h($name).'">';
+    if ($cur !== '' && !array_key_exists($cur, $pools)) $out .= '<option value="'.$h($cur).'" selected>'.$h($cur).' — not found on this server</option>';
+    foreach ($pools as $p => $fs) {
+        $sp = sp_ui_space($p);
+        $out .= '<option value="'.$h($p).'"'.($cur === $p ? ' selected' : '').'>'.$h($p).($sp ? ' — '.$h($sp['fs']).', '.$h(sp_ui_bytes($sp['used'])).' of '.$h(sp_ui_bytes($sp['size'])).' used' : '').'</option>';
+    }
+    return $out.'</select>';
+};
+// A manual action outside the settings form (forms cannot nest); buttons
+// inside the form point at it with form="...".
+$actionForms = [];
+$actionButton = static function ($action, $label, $primary = false) use (&$actionForms, $h) {
+    $actionForms[$action] = $label;
+    return '<button type="submit" form="sp-act-'.$h($action).'" class="sp-btn'.($primary ? ' sp-btn-primary' : '').'">'.$h($label).'</button>';
+};
+$bar = static function ($pct, $mark, $markLabel, $warnAt = null) {
+    if ($pct === null) return '<div class="sp-bar sp-bar-unknown"><span class="sp-bar-fill" style="width:0"></span></div>';
+    $state = ($warnAt !== null && $pct >= $warnAt) ? ' sp-bar-hot' : (($mark !== null && $pct >= $mark) ? ' sp-bar-warm' : '');
+    return '<div class="sp-bar'.$state.'" role="img" aria-label="'.$pct.'% used'.($mark !== null ? ', '.$markLabel.' at '.$mark.'%' : '').'"><span class="sp-bar-fill" style="width:'.$pct.'%"></span>'.($mark !== null ? '<span class="sp-bar-mark" style="left:'.$mark.'%" title="'.$markLabel.' '.$mark.'%"></span>' : '').'</div>';
+};
+$pill = static function ($on, $onText = 'On', $offText = 'Off') {
+    return '<span class="sp-pill '.($on ? 'sp-pill-on' : 'sp-pill-off').'">'.($on ? $onText : $offText).'</span>';
+};
+$poolNames = $pools ? ' Pools on this server: '.$h(implode(', ', array_keys($pools))).'.' : '';
+$now = time();
+$backups = sp_ui_backups();
+$targets = sp_ui_restore_targets();
+$btrfsPools = sp_ui_btrfs_pools();
+// Configured sources: whole pools become ticked boxes, anything else (a single
+// subvolume, a pool that is gone) is kept as an extra entry.
+$srcEntries = [];
+foreach (explode(';', (string)$v('BACKUP_SOURCES')) as $e) {
+    $e = trim($e);
+    if ($e === '' || !str_contains($e, '|')) continue;
+    [$sn, $spath] = array_map('trim', explode('|', $e, 2));
+    $srcEntries[] = ['name' => $sn, 'path' => rtrim($spath, '/')];
+}
+$c = $snap['cache']; $t = $snap['torrent']; $b = $snap['backup'];
+?>
+<style>
+/* Layout: one column of section panels; overview = alert list, three policy cards, system strip, actions.
+   Colours come from the active Unraid theme (black, white, azure, gray) with fallbacks. */
+.sp{--sp-fg:var(--text-color,#1c1b1b);--sp-muted:var(--alt-text-color,#7a7a7a);--sp-line:var(--border-color,rgba(128,128,128,.35));--sp-accent:var(--brand-orange,#f15a2c);--sp-good:#2f9e5b;--sp-warn:#d4920f;--sp-bad:#e0474c;--sp-tint:color-mix(in srgb,var(--sp-fg) 4%,transparent);--sp-tint2:color-mix(in srgb,var(--sp-fg) 8%,transparent);--sp-mono:ui-monospace,"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;--sp-radius:6px;
+  color:var(--sp-fg);max-width:1180px;font-size:1.3rem;line-height:1.5}
+.sp *{box-sizing:border-box}
+.sp [hidden]{display:none!important}
+.sp h2,.sp h3,.sp h4{margin:0;font-weight:600;text-wrap:balance}
+.sp p{margin:0}
+.sp code,.sp .sp-mono{font-family:var(--sp-mono);font-size:.92em}
+/* header */
+.sp-head{display:flex;align-items:center;gap:1.4rem;margin:0 0 1.6rem}
+.sp-head img{width:56px;height:56px;flex:0 0 56px}
+.sp-head-text{min-width:0;flex:1}
+.sp-head h2{font-size:2.2rem;display:flex;align-items:center;flex-wrap:wrap;gap:.4rem 1rem;letter-spacing:.01em}
+.sp-head p{color:var(--sp-muted);margin-top:.2rem;max-width:72ch}
+.sp-ver{font:500 1.1rem var(--sp-mono);color:var(--sp-muted)}
+/* pills and dots */
+.sp-pill{display:inline-flex;align-items:center;gap:.45rem;padding:.15rem .7rem;border-radius:999px;font-size:1.1rem;font-weight:600;letter-spacing:.04em;text-transform:uppercase;border:1px solid var(--sp-line);white-space:nowrap}
+.sp-pill::before{content:"";width:.6rem;height:.6rem;border-radius:50%;background:currentColor}
+.sp-pill-on{color:var(--sp-good);border-color:color-mix(in srgb,var(--sp-good) 45%,transparent)}
+.sp-pill-off{color:var(--sp-muted)}
+.sp-pill-busy{color:var(--sp-accent);border-color:color-mix(in srgb,var(--sp-accent) 45%,transparent)}
+.sp-pill-bad{color:var(--sp-bad);border-color:color-mix(in srgb,var(--sp-bad) 45%,transparent)}
+.sp-dot{display:inline-block;width:.75rem;height:.75rem;border-radius:50%;background:var(--sp-muted);flex:0 0 auto}
+.sp-dot.ok{background:var(--sp-good)}.sp-dot.bad{background:var(--sp-bad)}.sp-dot.warn{background:var(--sp-warn)}.sp-dot.busy{background:var(--sp-accent)}
+/* tabs */
+.sp-tabs{display:flex;gap:.2rem;border-bottom:1px solid var(--sp-line);margin:0 0 1.6rem;overflow-x:auto;scrollbar-width:thin}
+.sp-tabs button{all:unset;cursor:pointer;padding:.75rem 1.2rem;font-size:1.3rem;font-weight:600;color:var(--sp-muted);border-bottom:3px solid transparent;margin-bottom:-1px;white-space:nowrap;display:flex;align-items:center;gap:.5rem}
+.sp-tabs button:hover{color:var(--sp-fg)}
+.sp-tabs button[aria-selected="true"]{color:var(--sp-fg);border-bottom-color:var(--sp-accent)}
+.sp-tabs button:focus-visible{outline:2px solid var(--sp-accent);outline-offset:-2px}
+.sp-tabs .sp-dot{width:.6rem;height:.6rem}
+.sp-panel{display:none}
+.sp-panel.sp-active{display:block}
+/* section panels */
+.sp-section{border:1px solid var(--sp-line);border-radius:var(--sp-radius);margin:0 0 1.4rem;background:var(--sp-tint)}
+.sp-section>header{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;padding:1.2rem 1.6rem;border-bottom:1px solid var(--sp-line)}
+.sp-section>header h3{font-size:1.6rem}
+.sp-section>header p{color:var(--sp-muted);margin-top:.25rem;max-width:80ch}
+.sp-section-body{padding:.4rem 1.6rem 1.2rem}
+.sp-sub{font-size:1.1rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--sp-muted);margin:1.4rem 0 .2rem}
+/* setting rows */
+.sp-row{display:grid;grid-template-columns:minmax(0,22rem) minmax(0,1fr);gap:.4rem 2.4rem;padding:1rem 0;border-top:1px solid color-mix(in srgb,var(--sp-line) 55%,transparent)}
+.sp-sub+.sp-row,.sp-section-body>.sp-row:first-child{border-top:0}
+.sp-section.sp-off .sp-section-body>:not(:first-child){opacity:.55}
+.sp-section.sp-off .sp-section-body>:not(:first-child):focus-within{opacity:1}
+.sp-row-label label{font-weight:600;display:block}
+.sp-row-label p{color:var(--sp-muted);font-size:1.2rem;margin-top:.15rem}
+.sp-row-control{min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:.5rem}
+.sp-row-control .sp-hint{color:var(--sp-muted);font-size:1.2rem}
+.sp .sp-input{font:inherit;font-size:1.3rem;color:var(--sp-fg);background:var(--input-bg-color,transparent);border:1px solid var(--sp-line);border-radius:4px;padding:.55rem .8rem;margin:0;width:100%;max-width:34rem;min-height:3.2rem}
+.sp input.sp-input[type="text"]{font-family:var(--sp-mono);font-size:1.2rem}
+.sp .sp-input:focus{outline:2px solid color-mix(in srgb,var(--sp-accent) 60%,transparent);outline-offset:0;border-color:var(--sp-accent)}
+.sp .sp-input.sp-invalid{border-color:var(--sp-bad);outline:2px solid color-mix(in srgb,var(--sp-bad) 50%,transparent)}
+.sp-num{display:inline-flex;align-items:center;gap:.6rem}
+.sp-num .sp-input{width:9rem}
+.sp-unit{color:var(--sp-muted)}
+.sp textarea.sp-input{font-family:var(--sp-mono);font-size:1.2rem;max-width:46rem;min-height:9rem;resize:vertical}
+.sp select.sp-input{max-width:34rem;width:auto;min-width:16rem}
+.sp-check{display:inline-flex;align-items:center;gap:.5rem;color:var(--sp-muted);font-size:1.2rem;cursor:pointer}
+.sp-check input{margin:0}
+/* segmented on/off */
+.sp-seg{display:inline-flex;border:1px solid var(--sp-line);border-radius:5px;overflow:hidden}
+.sp-seg input{position:absolute;opacity:0;pointer-events:none}
+.sp-seg label{padding:.5rem 1.3rem;cursor:pointer;font-weight:600;color:var(--sp-muted);border-left:1px solid var(--sp-line);user-select:none;margin:0}
+.sp-seg label:first-of-type{border-left:0}
+.sp-seg input:checked+label{background:color-mix(in srgb,var(--sp-accent) 18%,transparent);color:var(--sp-fg)}
+.sp-seg input:focus-visible+label{outline:2px solid var(--sp-accent);outline-offset:-2px}
+/* buttons (theme buttons stay for Apply; these are the quieter in-page ones) */
+.sp .sp-btn{font:inherit;font-size:1.25rem;font-weight:600;cursor:pointer;padding:.55rem 1.2rem;margin:0;border-radius:4px;border:1px solid var(--sp-line);background:var(--sp-tint);color:var(--sp-fg);min-height:3.2rem;min-width:0;letter-spacing:normal;text-transform:none;white-space:nowrap}
+.sp .sp-btn:hover{background:var(--sp-tint2);border-color:var(--sp-muted)}
+.sp .sp-btn:focus-visible{outline:2px solid var(--sp-accent);outline-offset:1px}
+.sp .sp-btn:disabled{opacity:.55;cursor:progress}
+.sp .sp-btn-primary{border-color:color-mix(in srgb,var(--sp-accent) 60%,transparent);background:color-mix(in srgb,var(--sp-accent) 14%,transparent)}
+.sp .sp-btn-primary:hover{background:color-mix(in srgb,var(--sp-accent) 24%,transparent);border-color:var(--sp-accent)}
+.sp-btns{display:flex;flex-wrap:wrap;gap:.6rem}
+/* feedback banner */
+.sp-feedback{border:1px solid var(--sp-line);border-left:4px solid var(--sp-muted);border-radius:var(--sp-radius);padding:1rem 1.4rem;margin:0 0 1.4rem;background:var(--sp-tint)}
+.sp-feedback strong{display:block;font-size:1.4rem}
+.sp-feedback pre{margin:.5rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:1.2rem/1.5 var(--sp-mono);max-height:26rem;overflow:auto;color:var(--sp-fg)}
+.sp-feedback-running{border-left-color:var(--sp-accent)}
+.sp-feedback-success{border-left-color:var(--sp-good)}
+.sp-feedback-error{border-left-color:var(--sp-bad)}
+/* overview */
+.sp-alerts{display:flex;flex-direction:column;gap:.7rem;margin:0 0 1.4rem}
+.sp-alert{display:flex;gap:1rem;align-items:flex-start;padding:1rem 1.4rem;border-radius:var(--sp-radius);border:1px solid var(--sp-line);border-left:4px solid var(--sp-warn);background:color-mix(in srgb,var(--sp-warn) 7%,transparent)}
+.sp-alert.bad{border-left-color:var(--sp-bad);background:color-mix(in srgb,var(--sp-bad) 7%,transparent)}
+.sp-alert-text{min-width:0;flex:1}
+.sp-alert strong{display:block}
+.sp-alert p{color:var(--sp-muted);overflow-wrap:anywhere}
+.sp-alert .sp-btn{flex:0 0 auto}
+.sp-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,30rem),1fr));gap:1.2rem;margin:0 0 1.4rem}
+.sp-card{border:1px solid var(--sp-line);border-radius:var(--sp-radius);padding:1.3rem 1.5rem;background:var(--sp-tint);display:flex;flex-direction:column;gap:1rem;min-width:0}
+.sp-card-head{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+.sp-card-head h3{font-size:1.6rem}
+.sp-card .sp-kpi{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}
+.sp-kpi-value{font-size:2.6rem;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1}
+.sp-kpi-label{color:var(--sp-muted);font-size:1.2rem;text-align:right}
+.sp-facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.35rem 1.2rem;margin:0}
+.sp .sp-facts dt{color:var(--sp-muted);margin:0;width:auto;float:none;text-align:left;font-weight:400;padding:0}
+.sp .sp-facts dd{margin:0;width:auto;float:none;padding:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.sp-card-foot{margin-top:auto;display:flex;justify-content:flex-end}
+.sp button.sp-link{all:unset;cursor:pointer;color:var(--sp-accent);font-weight:600;font-size:1.2rem;background:none;border:0;padding:0;margin:0;min-width:0;text-transform:none;letter-spacing:normal}
+.sp button.sp-link:hover{text-decoration:underline;background:none;color:var(--sp-accent)}
+.sp button.sp-link:focus-visible{outline:2px solid var(--sp-accent);outline-offset:2px}
+.sp-bar{position:relative;height:.9rem;border-radius:999px;background:var(--sp-tint2);overflow:visible}
+.sp-bar-fill{display:block;height:100%;border-radius:999px;background:var(--sp-good);transition:width .3s}
+.sp-bar-warm .sp-bar-fill{background:var(--sp-warn)}
+.sp-bar-hot .sp-bar-fill{background:var(--sp-bad)}
+.sp-bar-mark{position:absolute;top:-.35rem;bottom:-.35rem;width:2px;margin-left:-1px;background:var(--sp-fg);opacity:.75}
+.sp-bar-legend{display:flex;justify-content:space-between;color:var(--sp-muted);font-size:1.15rem;margin-top:-.4rem}
+.sp-sources{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.55rem}
+.sp-sources li{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:.2rem .8rem;align-items:center}
+.sp-sources .sp-src-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-sources .sp-src-when{color:var(--sp-muted);font-size:1.2rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sp-sources .sp-src-err{grid-column:2 / -1;color:var(--sp-bad);font-size:1.15rem;overflow-wrap:anywhere}
+.sp-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr));border:1px solid var(--sp-line);border-radius:var(--sp-radius);margin:0 0 1.4rem;overflow:hidden}
+.sp-strip>div{padding:1rem 1.4rem;border-left:1px solid var(--sp-line);margin-left:-1px;min-width:0}
+.sp-strip span{display:block;color:var(--sp-muted);font-size:1.15rem;text-transform:uppercase;letter-spacing:.06em}
+.sp-strip strong{display:flex;align-items:center;gap:.5rem;font-weight:600;margin-top:.15rem;overflow-wrap:anywhere}
+.sp-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,34rem),1fr));gap:1.2rem}
+.sp-actions h4{font-size:1.15rem;text-transform:uppercase;letter-spacing:.08em;color:var(--sp-muted);margin:0 0 .7rem}
+/* sources preview */
+.sp-src-preview{display:flex;flex-wrap:wrap;gap:.5rem;max-width:46rem}
+.sp-picks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,24rem),1fr));gap:.6rem;width:100%;max-width:60rem}
+.sp .sp-pick{display:flex;align-items:center;gap:.9rem;padding:.8rem 1rem;border:1px solid var(--sp-line);border-radius:5px;cursor:pointer;margin:0;font-weight:400;min-width:0;background:transparent}
+.sp .sp-pick:hover{border-color:var(--sp-muted)}
+.sp .sp-pick input{margin:0;flex:0 0 auto;width:1.6rem;height:1.6rem;accent-color:var(--sp-accent)}
+.sp .sp-pick.sp-picked{border-color:color-mix(in srgb,var(--sp-accent) 60%,transparent);background:color-mix(in srgb,var(--sp-accent) 8%,transparent)}
+.sp .sp-pick.sp-pick-bad i{color:var(--sp-bad)}
+.sp-pick-main{display:flex;flex-direction:column;min-width:0;flex:1}
+.sp-pick-main b{font-weight:600}
+.sp-pick-main i{font-style:normal;color:var(--sp-muted);font-size:1.15rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sp-pick-size{font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.sp-pick-size small{color:var(--sp-muted);font-size:1.1rem}
+.sp-more{width:100%;max-width:60rem}
+.sp-more summary{cursor:pointer;color:var(--sp-muted);font-size:1.2rem}
+.sp-more-body{display:flex;gap:.6rem;margin:.6rem 0 .3rem}
+.sp-more-body .sp-input{max-width:28rem}
+/* backups tab */
+.sp-gens{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.sp-gens th{text-align:left;font-size:1.1rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--sp-muted);padding:.5rem .8rem;border-bottom:1px solid var(--sp-line)}
+.sp-gens td{padding:.65rem .8rem;border-bottom:1px solid color-mix(in srgb,var(--sp-line) 55%,transparent);vertical-align:middle}
+.sp-gens tr:last-child td{border-bottom:0}
+.sp-gens td.sp-gen-actions{text-align:right;white-space:nowrap}
+.sp-gens td.sp-gen-actions .sp-btn{margin-left:.4rem}
+.sp-gens .sp-gen-date{font-weight:600}
+.sp-gens .sp-gen-ago{color:var(--sp-muted);font-size:1.15rem}
+.sp-tag{display:inline-block;font-size:1.05rem;font-weight:600;padding:.05rem .55rem;border-radius:999px;border:1px solid var(--sp-line);color:var(--sp-muted);margin-right:.3rem;white-space:nowrap}
+.sp-tag-new{color:var(--sp-good);border-color:color-mix(in srgb,var(--sp-good) 45%,transparent)}
+.sp-table-wrap{overflow-x:auto}
+.sp .sp-btn-danger{border-color:color-mix(in srgb,var(--sp-bad) 50%,transparent);color:var(--sp-bad)}
+.sp .sp-btn-danger.sp-armed{background:var(--sp-bad);color:#fff;border-color:var(--sp-bad)}
+.sp-restore{border:1px solid color-mix(in srgb,var(--sp-accent) 55%,transparent);border-radius:var(--sp-radius);margin:0 0 1.4rem;background:color-mix(in srgb,var(--sp-accent) 5%,transparent)}
+.sp-restore-target{font-family:var(--sp-mono);font-size:1.2rem;overflow-wrap:anywhere}
+.sp-usage{display:flex;flex-direction:column;gap:.5rem;min-width:min(100%,26rem)}
+.sp-chip{display:inline-flex;align-items:center;gap:.5rem;border:1px solid var(--sp-line);border-radius:4px;padding:.2rem .7rem;font-size:1.15rem}
+.sp-chip b{font-weight:600}
+.sp-chip i{font-style:normal;color:var(--sp-muted)}
+.sp-chip.bad{border-color:var(--sp-bad);color:var(--sp-bad)}
+.sp-retention{display:grid;grid-template-columns:repeat(4,minmax(0,8.5rem));gap:.8rem}
+.sp-retention label{display:flex;flex-direction:column;gap:.3rem;font-size:1.15rem;color:var(--sp-muted)}
+.sp-retention .sp-input{width:100%}
+/* log */
+.sp-log{margin:0;min-height:30rem;max-height:60rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:1.15rem/1.55 var(--sp-mono);padding:1.2rem 1.4rem;border-top:1px solid var(--sp-line)}
+.sp-log-empty{color:var(--sp-muted);padding:2rem 1.4rem;border-top:1px solid var(--sp-line)}
+/* apply bar */
+.sp-apply{position:sticky;bottom:0;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1rem 1.6rem;margin:1.4rem 0 0;border:1px solid var(--sp-line);border-radius:var(--sp-radius);background:var(--background-color,#fff);box-shadow:0 -6px 18px -12px rgba(0,0,0,.45)}
+.sp-apply-text{color:var(--sp-muted)}
+.sp-apply.sp-dirty .sp-apply-text{color:var(--sp-fg);font-weight:600}
+.sp-apply.sp-dirty .sp-apply-text::before{content:"";display:inline-block;width:.7rem;height:.7rem;border-radius:50%;background:var(--sp-accent);margin-right:.6rem;vertical-align:.1rem}
+.sp-apply input[type="submit"],.sp-apply input[type="button"]{margin:0 0 0 .6rem}
+@media (max-width:760px){
+  .sp-gens th:nth-child(2),.sp-gens td:nth-child(2){display:none}
+  .sp-row{grid-template-columns:1fr;gap:.5rem}
+  .sp-head img{width:44px;height:44px;flex-basis:44px}
+  .sp-section>header,.sp-section-body{padding-left:1.1rem;padding-right:1.1rem}
+  .sp-retention{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sp-alert{flex-wrap:wrap}
+}
+@media (prefers-reduced-motion:reduce){.sp-bar-fill{transition:none}}
+</style>
+
+<div class="sp" id="sp-root">
+<div class="sp-head">
+  <img src="/plugins/storage.policy/images/storage-policy.svg" alt="" aria-hidden="true">
+  <div class="sp-head-text">
+    <h2>Storage Policy <?=$snap['enabled'] ? '<span class="sp-pill sp-pill-on">Automation on</span>' : '<span class="sp-pill sp-pill-off">Automation off</span>'?><?php if ($snap['version'] !== ''): ?><span class="sp-ver">v<?=$h($snap['version'])?></span><?php endif; ?></h2>
+    <p>Drains the SSD write cache with Unraid's mover, moves finished torrents to the array, and backs up Btrfs pools to an array disk, while waking the array as rarely as possible.</p>
+  </div>
+</div>
+
+<div class="sp-feedback" data-sp-feedback hidden role="status" aria-live="polite" aria-atomic="true"><strong data-sp-feedback-title></strong><pre data-sp-feedback-text></pre></div>
+
+<div class="sp-tabs" role="tablist" aria-label="Storage Policy sections">
+  <button type="button" role="tab" data-sp-tab="overview" aria-selected="false">Overview<?php if ($snap['alerts']): ?><span class="sp-dot <?=in_array('bad', array_column($snap['alerts'], 'level'), true) ? 'bad' : 'warn'?>" aria-label="needs attention"></span><?php endif; ?></button>
+  <button type="button" role="tab" data-sp-tab="cache" aria-selected="false">Write cache</button>
+  <button type="button" role="tab" data-sp-tab="torrents" aria-selected="false">Torrents</button>
+  <button type="button" role="tab" data-sp-tab="backup" aria-selected="false">Backup</button>
+  <button type="button" role="tab" data-sp-tab="backups" aria-selected="false">Restore</button>
+  <button type="button" role="tab" data-sp-tab="general" aria-selected="false">General</button>
+  <button type="button" role="tab" data-sp-tab="log" aria-selected="false">Log</button>
+</div>
+
+<!-- ============================== Overview ============================== -->
+<section class="sp-panel" data-sp-panel="overview" role="tabpanel">
+  <?php if ($snap['alerts']): ?>
+  <div class="sp-alerts">
+    <?php foreach ($snap['alerts'] as $a): ?>
+    <div class="sp-alert <?=$a['level'] === 'bad' ? 'bad' : ''?>">
+      <span class="sp-dot <?=$a['level'] === 'bad' ? 'bad' : 'warn'?>" style="margin-top:.45rem"></span>
+      <div class="sp-alert-text"><strong><?=$h($a['title'])?></strong><p><?=$h($a['text'])?></p></div>
+      <button type="button" class="sp-btn" data-sp-goto="<?=$h($a['tab'])?>">Open</button>
+    </div>
+    <?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+
+  <div class="sp-cards">
+    <article class="sp-card">
+      <div class="sp-card-head"><h3>Write cache</h3><?=$c['enabled'] ? ($c['mover_running'] ? '<span class="sp-pill sp-pill-busy">Mover running</span>' : $pill(true)) : $pill(false)?></div>
+      <div class="sp-kpi"><span class="sp-kpi-value"><?=$c['percent'] !== null ? $h($c['percent']).'%' : '—'?></span><span class="sp-kpi-label"><?=$c['pool_found'] ? 'used on '.$h($c['pool']) : 'pool “'.$h($c['pool']).'” not found'?></span></div>
+      <?=$bar($c['percent'], $c['threshold'], 'mover starts')?>
+      <div class="sp-bar-legend"><span>0%</span><span>mover starts at <?=$h($c['threshold'])?>%</span><span>100%</span></div>
+      <dl class="sp-facts">
+        <dt>Mover</dt><dd><?=$c['mover_running'] ? 'running' : 'idle'?></dd>
+        <dt>Unraid mover schedule</dt><dd><?=$c['scheduler_disabled'] === true ? 'disabled' : ($c['scheduler_disabled'] === false ? '<span style="color:var(--sp-bad)">enabled</span>' : 'unknown')?></dd>
+      </dl>
+      <div class="sp-card-foot"><button type="button" class="sp-link" data-sp-goto="cache">Settings →</button></div>
+    </article>
+
+    <article class="sp-card">
+      <div class="sp-card-head"><h3>Torrents</h3><?=$t['enabled'] ? ($t['archive_running'] ? '<span class="sp-pill sp-pill-busy">Archiving</span>' : ($t['emergency'] ? '<span class="sp-pill sp-pill-bad">Pool nearly full</span>' : $pill(true))) : $pill(false)?></div>
+      <div class="sp-kpi"><span class="sp-kpi-value"><?=$t['percent'] !== null ? $h($t['percent']).'%' : '—'?></span><span class="sp-kpi-label"><?=$t['pool_found'] ? 'used on '.$h($t['pool']) : 'pool “'.$h($t['pool']).'” not found'?></span></div>
+      <?=$bar($t['percent'], $t['emergency_percent'], 'emergency', $t['emergency_percent'])?>
+      <div class="sp-bar-legend"><span>0%</span><span>emergency at <?=$h($t['emergency_percent'])?>%</span><span>100%</span></div>
+      <dl class="sp-facts">
+        <dt>Client</dt><dd><?=$t['client'] === 'deluge' ? 'Deluge' : 'qBittorrent'?></dd>
+        <dt>Ready to archive</dt><dd><?=is_int($t['ready']) ? $h($t['ready']) : '—'?></dd>
+      </dl>
+      <div class="sp-card-foot"><button type="button" class="sp-link" data-sp-goto="torrents">Settings →</button></div>
+    </article>
+
+    <article class="sp-card">
+      <?php $failing = array_filter($b['sources'], fn($s) => $s['failure'] !== null); ?>
+      <div class="sp-card-head"><h3>Backup</h3><?=$b['enabled'] ? ($b['running'] ? '<span class="sp-pill sp-pill-busy">Running</span>' : ($failing ? '<span class="sp-pill sp-pill-bad">'.count($failing).' failing</span>' : $pill(true))) : $pill(false)?></div>
+      <div class="sp-kpi"><span class="sp-kpi-value"><?=$h(str_replace(' ago', '', sp_ui_ago($b['last_complete'], $now)))?></span><span class="sp-kpi-label"><?=$b['last_complete'] ? 'since every source<br>last succeeded' : 'no complete backup yet'?></span></div>
+      <?php if ($b['sources']): ?>
+      <ul class="sp-sources">
+        <?php foreach ($b['sources'] as $s): ?>
+        <li title="<?=$h($s['path'].' ('.$s['mode'].')')?>">
+          <span class="sp-dot <?=$s['failure'] ? 'bad' : ($s['last_success'] ? 'ok' : '')?>"></span>
+          <span class="sp-src-name"><?=$h($s['name'])?></span>
+          <span class="sp-src-when"><?=$h(sp_ui_ago($s['last_success'], $now))?></span>
+          <?php if ($s['failure']): ?><span class="sp-src-err"><?=$h($s['failure']['reason'])?></span><?php endif; ?>
+        </li>
+        <?php endforeach; ?>
+      </ul>
+      <?php endif; ?>
+      <dl class="sp-facts">
+        <dt>Destination</dt><dd><?=$b['dest_disk'] !== '' ? $h($b['dest_disk']).($b['dest_spun_down'] === true ? ' · spun down' : ($b['dest_spun_down'] === false ? ' · spinning' : '')) : '—'?></dd>
+        <dt>Runs without waiting for disk</dt><dd><?=$b['next_forced'] ? ($b['next_forced'] <= $now ? 'now (overdue)' : 'in '.$h(sp_ui_duration($b['next_forced'] - $now))) : 'on first run'?></dd>
+      </dl>
+      <div class="sp-card-foot" style="gap:1.4rem"><button type="button" class="sp-link" data-sp-goto="backups">Restore &amp; manage →</button><button type="button" class="sp-link" data-sp-goto="backup">Settings →</button></div>
+    </article>
+  </div>
+
+  <div class="sp-strip">
+    <?php $arr = $snap['array_active']; ?>
+    <div><span>Array (cached)</span><strong><span class="sp-dot <?=$arr === true ? 'busy' : ($arr === false ? 'ok' : '')?>"></span><?=$arr === true ? 'spinning' : ($arr === false ? 'asleep' : 'not checked')?></strong></div>
+    <?php $jobs = array_values(array_filter([$t['archive_running'] ? 'torrent archive' : '', $b['running'] ? 'backup' : '', $c['mover_running'] ? 'mover' : ''])); ?>
+    <div><span>Running now</span><strong><span class="sp-dot <?=$jobs ? 'busy' : 'ok'?>"></span><?=$jobs ? $h(implode(', ', $jobs)) : 'nothing'?></strong></div>
+    <?php $mj = $snap['manual_job']; ?>
+    <div><span>Last manual action</span><strong><?php if ($mj): $st = $mj['state'] ?? ''; ?><span class="sp-dot <?=$st === 'running' ? 'busy' : ($st === 'stale' || (($mj['rc'] ?? 0) !== 0) ? 'bad' : 'ok')?>"></span><?=$h(str_replace('-', ' ', (string)($mj['action'] ?? '')))?> · <?=$h($st === 'finished' ? ((($mj['rc'] ?? 0) === 0) ? 'done' : 'failed') : $st)?><?php else: ?>none<?php endif; ?></strong></div>
+    <div><span>Checks every</span><strong><?=$h($v('CONTROLLER_INTERVAL_MINUTES', '5'))?> min<?=$snap['enabled'] ? '' : ' (paused)'?></strong></div>
+  </div>
+
+  <div class="sp-section">
+    <header><div><h3>Actions</h3><p>Manual actions run even when automation is off. Long jobs continue in the background; their result appears above and in the log.</p></div></header>
+    <div class="sp-section-body"><div class="sp-actions" style="padding-top:1rem">
+      <div><h4>Run now</h4><div class="sp-btns">
+        <?=$actionButton('backup-now', 'Back up now', true)?>
+        <?=$actionButton('archive-now', 'Archive ready torrents')?>
+        <?=$actionButton('maintenance', 'Run all policies')?>
+      </div></div>
+      <div><h4>Check</h4><div class="sp-btns">
+        <?=$actionButton('diagnostics', 'Run diagnostics')?>
+        <?=$actionButton('validate-backup', 'Check backup sources')?>
+        <?=$actionButton('test-torrent', 'Test torrent client')?>
+      </div></div>
+    </div></div>
+  </div>
+</section>
+
+<form method="POST" action="/update.php" target="progressFrame" id="sp-settings-form" autocomplete="off">
+<input type="hidden" name="csrf_token" value="<?=$h($csrf)?>">
+<input type="hidden" name="#file" value="storage.policy/storage.policy.cfg">
+<input type="hidden" name="#include" value="plugins/storage.policy/include/validate-settings.php">
+<input type="hidden" name="#command" value="/plugins/storage.policy/scripts/web-action.php">
+<input type="hidden" name="#arg[1]" value="apply">
+<input type="hidden" name="#arg[2]" value="">
+
+<datalist id="sp-pool-list"><?php foreach ($pools as $p => $fs): ?><option value="<?=$h($p)?>"><?=$h($fs)?></option><?php endforeach; ?></datalist>
+
+<!-- ============================== Write cache ============================== -->
+<section class="sp-panel" data-sp-panel="cache" role="tabpanel">
+  <div class="sp-section">
+    <header><div><h3>Write cache</h3><p>When the cache pool fills up to the threshold, Storage Policy starts Unraid's own mover. It never moves files itself, and it reads pool usage from Unraid's cached state, so checking does not wake any disk.</p></div></header>
+    <div class="sp-section-body">
+      <?=$row('Cache policy', 'Start the mover by pool usage instead of on a fixed schedule.', $seg('CACHE_ENABLED', ['yes' => 'On', 'no' => 'Off']))?>
+      <?=$row('Cache pool', 'The pool whose usage is watched.', $poolSelect('CACHE_POOL', $pools).'<span class="sp-hint">The mover itself is global: it moves every share set to move, from every pool.</span>')?>
+      <?=$row('Start the mover at', 'Pool usage that triggers a mover run.', $num('CACHE_THRESHOLD_PERCENT', '% used', 1, 99).'<div class="sp-thresh" data-sp-thresh="CACHE_THRESHOLD_PERCENT" data-pct="'.$h($c['percent'] ?? '').'" style="width:100%;max-width:34rem">'.$bar($c['percent'], $c['threshold'], 'mover starts').'</div><span class="sp-hint">'.($c['percent'] !== null ? 'Now '.$h($c['percent']).'% used on '.$h($c['pool']).'.' : ($c['pool_found'] ? 'Current usage is not available for this pool.' : 'There is no pool named '.$h($c['pool']).'.')).'</span>')?>
+      <?=$row('Check every', 'How often usage is compared with the threshold.', $num('CACHE_CHECK_INTERVAL_MINUTES', 'minutes', 1, 1440))?>
+      <div class="sp-sub">Before you turn it on</div>
+      <?=$row('Unraid mover schedule', 'Must be Disabled, so that only Storage Policy starts the mover.', '<span>'.($c['scheduler_disabled'] === true ? '<span class="sp-pill sp-pill-on">Disabled</span>' : ($c['scheduler_disabled'] === false ? '<span class="sp-pill sp-pill-bad">Enabled</span>' : '<span class="sp-pill sp-pill-off">Unknown</span>')).'</span><span class="sp-hint">Change it in Settings → Scheduler → Mover Settings → Mover schedule.</span>')?>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== Torrents ============================== -->
+<section class="sp-panel" data-sp-panel="torrents" role="tabpanel">
+  <div class="sp-section">
+    <header><div><h3>Torrents</h3><p>Finished torrents keep seeding from the torrent pool. Once one reaches the target ratio or the seeding time limit, it is paused, copied to the array archive, checked, and only then deleted from the torrent pool and removed from the client (its files are never deleted through the client).</p></div></header>
+    <div class="sp-section-body">
+      <?=$row('Torrent policy', 'Archive finished torrents automatically.', $seg('TORRENT_ENABLED', ['yes' => 'On', 'no' => 'Off']))?>
+
+      <div class="sp-sub">Connection</div>
+      <?=$row('Client', '', $seg('TORRENT_CLIENT', ['qbittorrent' => 'qBittorrent', 'deluge' => 'Deluge']))?>
+      <?=$row('Web UI address', 'Base URL of the client\'s web interface. A path for a reverse proxy is fine.', $text('TORRENT_URL', 'http://127.0.0.1:8080'))?>
+      <?=$row('Username', 'qBittorrent Web UI user.', $text('TORRENT_USERNAME', 'admin'), ' data-sp-client="qbittorrent"')?>
+      <?=$row('Password', 'qBittorrent Web UI password, or the Deluge Web password.', '<input type="password" class="sp-input" id="sp-torrent_password" name="TORRENT_PASSWORD" value="" autocomplete="new-password" placeholder="'.($torrentPasswordSet ? 'Saved — leave empty to keep it' : 'Not set').'"><label class="sp-check"><input type="checkbox" id="sp-clear-torrent-password" name="CLEAR_TORRENT_PASSWORD" value="yes"> Remove the saved password</label>')?>
+      <?=$row('Deluge daemon', 'Host ID from Deluge\'s Connection Manager. Leave empty to use the first daemon that is online.', $text('DELUGE_HOST_ID', 'first online daemon'), ' data-sp-client="deluge"')?>
+      <?=$row('', '', '<div class="sp-btns">'.$actionButton('test-torrent', 'Test connection').'</div><span class="sp-hint">Tests the saved settings: apply changes first.</span>')?>
+
+      <div class="sp-sub">Where the files are</div>
+      <?=$row('Torrent pool', 'Pool the downloads live on. Its usage drives the emergency pause.', $poolSelect('TORRENT_POOL', $pools))?>
+      <?=$row('Download folder in the client', 'The folder as the client (or its container) sees it.', $text('TORRENT_CONTAINER_ROOT', '/downloads'))?>
+      <?=$row('Same folder on Unraid', 'Where that folder is on the server. Must be inside the torrent pool.', $text('TORRENT_HOST_ROOT', '/mnt/TORRENTSHDD/downloads'))?>
+      <?=$row('Archive folder', 'A share that lives on the array only (no cache), under /mnt/user.', $text('TORRENT_ARCHIVE_ROOT', '/mnt/user/TORRENTS'))?>
+      <?=$row('Folder per category', 'Archive into a subfolder named after the torrent\'s category or label.', $seg('TORRENT_ARCHIVE_PRESERVE_CATEGORY', ['yes' => 'Yes', 'no' => 'No']))?>
+
+      <div class="sp-sub">When to archive</div>
+      <?=$row('Ratio reached', 'Archive once the upload ratio reaches this value…', $num('TORRENT_REQUIRED_RATIO', 'ratio', 0, 1000, '0.01'))?>
+      <?=$row('Or seeded for', '…or once this many days have passed since the download finished, whichever comes first.', $num('TORRENT_MAX_SEEDING_DAYS', 'days', 1, 3650))?>
+      <?=$row('After archiving', '', $seg('TORRENT_REMOVE_AFTER_ARCHIVE', ['yes' => 'Remove from client', 'no' => 'Keep paused in client']))?>
+      <?=$row('Check every', 'How often the client is asked which torrents are ready.', $num('TORRENT_CHECK_INTERVAL_MINUTES', 'minutes', 1, 1440))?>
+
+      <div class="sp-sub">If the torrent pool fills up</div>
+      <?=$row('Emergency at', 'Torrent pool usage that counts as an emergency.', $num('TORRENT_EMERGENCY_PERCENT', '% used', 1, 99).'<div style="width:100%;max-width:34rem" data-sp-thresh="TORRENT_EMERGENCY_PERCENT">'.$bar($t['percent'], $t['emergency_percent'], 'emergency', $t['emergency_percent']).'</div>')?>
+      <?=$row('Then', 'Paused downloads resume by themselves when usage drops 5 points below the limit.', $seg('TORRENT_EMERGENCY_ACTION', ['pause-incomplete' => 'Pause downloads and notify', 'notify' => 'Only notify']))?>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== Backup ============================== -->
+<section class="sp-panel" data-sp-panel="backup" role="tabpanel">
+  <div class="sp-section">
+    <header><div><h3>Backup</h3><p>Takes read-only Btrfs snapshots of each source and sends them to an array disk with <code>btrfs send</code>. After the first full copy only changes are sent. Every source is backed up on its own: one failing source does not stop the others.</p></div></header>
+    <div class="sp-section-body">
+      <?=$row('Backup policy', 'Back up the sources automatically.', $seg('BACKUP_ENABLED', ['yes' => 'On', 'no' => 'Off']))?>
+
+      <div class="sp-sub">What to back up</div>
+      <?php
+        $boxes = '';
+        $wholeNames = [];
+        foreach ($btrfsPools as $pool => $sp) {
+            $checked = false; $useName = $pool;
+            foreach ($srcEntries as $se) if ($se['path'] === "/mnt/$pool") { $checked = true; $useName = $se['name']; $wholeNames[$se['name']] = true; }
+            $boxes .= '<label class="sp-pick'.($checked ? ' sp-picked' : '').'"><input type="checkbox" data-sp-src="'.$h($useName).'|/mnt/'.$h($pool).'"'.($checked ? ' checked' : '').'>'
+                .'<span class="sp-pick-main"><b>'.$h($pool).'</b><i>whole pool · /mnt/'.$h($pool).'</i></span>'
+                .($sp ? '<span class="sp-pick-size">'.$h(sp_ui_bytes($sp['used'])).'<small> of '.$h(sp_ui_bytes($sp['size'])).'</small></span>' : '').'</label>';
+        }
+        foreach ($srcEntries as $se) {
+            if (isset($wholeNames[$se['name']])) continue;
+            $gone = preg_match('#^/mnt/([^/]+)$#', $se['path'], $mm) && !isset($btrfsPools[$mm[1]]);
+            $boxes .= '<label class="sp-pick sp-picked'.($gone ? ' sp-pick-bad' : '').'"><input type="checkbox" checked data-sp-src="'.$h($se['name']).'|'.$h($se['path']).'">'
+                .'<span class="sp-pick-main"><b>'.$h($se['name']).'</b><i>'.($gone ? 'pool not found · ' : (preg_match('#^/mnt/[^/]+$#', $se['path']) ? 'whole pool · ' : 'subvolume · ')).$h($se['path']).'</i></span></label>';
+        }
+        if ($boxes === '') $boxes = '<p class="sp-hint">No Btrfs pools found on this server.</p>';
+        echo $row('Sources', 'Tick the pools to back up. A whole pool includes every subvolume on it (appdata, domains, system…).',
+            '<input type="hidden" name="BACKUP_SOURCES" id="sp-backup_sources" value="'.$h($v('BACKUP_SOURCES')).'">'
+            .'<div class="sp-picks" data-sp-picks>'.$boxes.'</div>'
+            .'<details class="sp-more"><summary>Back up a single subvolume instead</summary><div class="sp-more-body"><input type="text" class="sp-input" id="sp-src-custom" placeholder="/mnt/nvm/appdata" spellcheck="false" autocomplete="off"><button type="button" class="sp-btn" data-sp-src-add>Add</button></div><p class="sp-hint">Only that subvolume is copied, without anything nested inside it. Choose a whole pool unless you need this.</p></details>'
+            .'<span class="sp-hint" data-sp-src-summary></span>');
+      ?>
+      <?=$row('Docker layers', 'Docker image and container layers are rebuilt from images, so they are usually left out. Volumes and appdata are always included.', $seg('BACKUP_EXCLUDE_DOCKER', ['yes' => 'Leave out', 'no' => 'Include']))?>
+      <?=$row('Swap files', '', '<span class="sp-hint">A subvolume that holds an active swap file cannot be snapshotted and is left out automatically.</span>')?>
+
+      <div class="sp-sub">Where backups go</div>
+      <input type="hidden" name="BACKUP_BACKEND" value="btrfs-send">
+      <?=$row('Destination folder', 'A folder on one Btrfs-formatted array disk, written directly as <code>/mnt/diskN/…</code> (not <code>/mnt/user</code>).'.($btrfsDisks ? ' Btrfs data disks here: '.$h(implode(', ', $btrfsDisks)).'.' : ''), $text('BTRFS_BACKUP_ROOT', '/mnt/disk5/backups/storage-policy').'<div class="sp-btns">'.$actionButton('init-target', 'Prepare folder').$actionButton('test-target', 'Check folder').'</div><span class="sp-hint">Prepare a new, empty folder once before the first backup. Both buttons use the saved settings.</span>')?>
+
+      <div class="sp-sub">When</div>
+      <?=$row('Back up while the disk spins', 'If the destination disk is already spinning, back up when the last backup is older than this.', $num('MIN_BACKUP_INTERVAL_HOURS', 'hours', 1, 8760))?>
+      <?=$row('Wake the disk after', 'Never let a backup get older than this; the disk is spun up if needed.', $num('MAX_BACKUP_AGE_HOURS', 'hours', 1, 8760))?>
+
+      <div class="sp-sub">How long to keep backups</div>
+      <?=$row('Keep', 'The newest backup of each day, week, month and year, for this many periods. The latest backup and the one the next incremental needs are always kept. 0 turns a period off.', '<div class="sp-retention">'
+        .'<label for="sp-keep_daily">Days<input type="number" class="sp-input" id="sp-keep_daily" name="KEEP_DAILY" min="0" max="10000" value="'.$h($v('KEEP_DAILY')).'"></label>'
+        .'<label for="sp-keep_weekly">Weeks<input type="number" class="sp-input" id="sp-keep_weekly" name="KEEP_WEEKLY" min="0" max="10000" value="'.$h($v('KEEP_WEEKLY')).'"></label>'
+        .'<label for="sp-keep_monthly">Months<input type="number" class="sp-input" id="sp-keep_monthly" name="KEEP_MONTHLY" min="0" max="10000" value="'.$h($v('KEEP_MONTHLY')).'"></label>'
+        .'<label for="sp-keep_yearly">Years<input type="number" class="sp-input" id="sp-keep_yearly" name="KEEP_YEARLY" min="0" max="10000" value="'.$h($v('KEEP_YEARLY')).'"></label></div>')?>
+      <?=$row('Clean up every', 'Old backups are removed after a successful backup at most this often.', $num('PRUNE_INTERVAL_HOURS', 'hours', 1, 8760).'<div class="sp-btns">'.$actionButton('prune-now', 'Clean up now').'</div>')?>
+
+      <div class="sp-sub">Scripts around the snapshot</div>
+      <?=$row('Before snapshots', 'Optional executable run just before the snapshots are taken, e.g. to pause a database. Absolute path.', $text('PRE_BACKUP_HOOK', '/boot/config/scripts/pre-backup.sh'))?>
+      <?=$row('After snapshots', 'Run right after the snapshots, before the copy starts; also run if the backup fails after the first script.', $text('POST_BACKUP_HOOK', '/boot/config/scripts/post-backup.sh'))?>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== General ============================== -->
+<section class="sp-panel" data-sp-panel="general" role="tabpanel">
+  <div class="sp-section">
+    <header><div><h3>General</h3><p>The master switch for everything that runs on its own. With automation off, nothing happens unless you press a button.</p></div></header>
+    <div class="sp-section-body">
+      <?=$row('Automation', 'Run the enabled policies on a schedule.', $seg('ENABLED', ['yes' => 'On', 'no' => 'Off']))?>
+      <?=$row('Check every', 'How often Storage Policy wakes up to check the policies. Each policy then follows its own interval.', $num('CONTROLLER_INTERVAL_MINUTES', 'minutes', 1, 60))?>
+      <?=$row('Repeat notifications after', 'The same Unraid notification is not sent again within this time.', $num('NOTIFY_COOLDOWN_SECONDS', 'seconds', 0, 86400))?>
+    </div>
+  </div>
+</section>
+
+<div class="sp-apply" data-sp-apply hidden>
+  <span class="sp-apply-text" data-sp-apply-text>All changes saved.</span>
+  <span><input type="button" value="Discard changes" data-sp-reset disabled><input type="submit" value="Apply"></span>
+</div>
+</form>
+
+<!-- ============================== Restore / manage ============================== -->
+<section class="sp-panel" data-sp-panel="backups" role="tabpanel">
+  <?php
+    $dest = $b['dest_space'];
+    $listedAt = $backups['listed_at'] ?? null;
+  ?>
+  <div class="sp-section">
+    <header>
+      <div><h3>Stored backups</h3><p>Every backup is a complete, browsable copy of its source at that moment. Restore copies one into a new folder; nothing that exists is overwritten.</p></div>
+      <div class="sp-usage">
+        <?php if ($dest): $pct = (int)round($dest['used'] * 100 / $dest['size']); ?>
+          <?=$bar($pct, null, '', 90)?>
+          <span class="sp-hint"><?=$h($b['dest_disk'])?> (backup disk): <?=$h(sp_ui_bytes($dest['used']))?> used of <?=$h(sp_ui_bytes($dest['size']))?>, <?=$h(sp_ui_bytes($dest['free']))?> free</span>
+        <?php endif; ?>
+      </div>
+    </header>
+    <div class="sp-section-body" style="padding-top:1rem">
+      <div class="sp-btns" style="align-items:center">
+        <button type="button" class="sp-btn" data-sp-dyn="list-backups" data-sp-label="Refresh list" data-sp-reload="1">Refresh list</button>
+        <span class="sp-hint"><?=$listedAt ? 'List as of '.$h(date('d.m.Y H:i', (int)$listedAt)).'. It updates by itself after every backup and clean-up.' : 'No list yet: refresh it once.'?><?=$b['dest_spun_down'] === true ? ' Refreshing spins up '.$h($b['dest_disk']).'.' : ''?></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sp-restore" data-sp-restore hidden>
+    <div class="sp-section" style="margin:0;border:0;background:transparent">
+      <header><div><h3>Restore <span data-sp-r-title></span></h3><p>The backup is restored into a new folder on the disk or pool you choose: the original pool, another pool or an array disk. On a Btrfs disk or pool its subvolumes are rebuilt; on any other disk the files are copied. Move the data where you need it afterwards.</p></div>
+        <button type="button" class="sp-btn" data-sp-r-cancel>Close</button></header>
+      <div class="sp-section-body">
+        <?=$row('Restore to', 'Disk or pool that receives the new folder.', (function () use ($targets, $h) {
+            $o = '<select class="sp-input" id="sp-r-disk">';
+            foreach ($targets as $n => $t) $o .= '<option value="'.$h($n).'" data-fs="'.$h($t['fs']).'" data-free="'.$h((string)$t['free']).'">'.$h($n).' — '.$h($t['kind']).', '.$h($t['fs']).', '.$h(sp_ui_bytes($t['free'])).' free</option>';
+            return $o.'</select>';
+        })())?>
+        <?=$row('New folder', 'Created inside the chosen disk or pool. It must not exist yet.', '<input type="text" class="sp-input" id="sp-r-folder" spellcheck="false" autocomplete="off">')?>
+        <?=$row('What to restore', 'Everything, or one folder or file from the backup.', '<div class="sp-seg" role="radiogroup"><input type="radio" id="sp-r-all" name="sp-r-what" value="all" checked><label for="sp-r-all">Everything</label><input type="radio" id="sp-r-part" name="sp-r-what" value="part"><label for="sp-r-part">One folder or file</label></div><input type="text" class="sp-input" id="sp-r-path" list="sp-r-paths" placeholder="appdata/plex" spellcheck="false" autocomplete="off" hidden><datalist id="sp-r-paths"></datalist>')?>
+        <?=$row('Result', '', '<span class="sp-restore-target" data-sp-r-result></span><span class="sp-hint" data-sp-r-note></span><div class="sp-btns"><button type="button" class="sp-btn sp-btn-primary" data-sp-r-start>Start restore</button></div><span class="sp-hint">Runs in the background; large backups take a while. Progress is in the log, and Unraid notifies you when it finishes.</span>')?>
+      </div>
+    </div>
+  </div>
+
+  <?php if (!$backups || empty($backups['sources'])): ?>
+    <div class="sp-section"><div class="sp-section-body" style="padding:1.6rem"><p class="sp-hint">No backups are listed yet.</p></div></div>
+  <?php else: foreach ($backups['sources'] as $src): $gens = $src['generations'] ?? []; ?>
+  <div class="sp-section" data-sp-source="<?=$h($src['name'])?>">
+    <header><div><h3><?=$h($src['name'])?></h3><p><?=$h(($src['path'] ?? '') !== '' ? $src['path'] : 'source path unknown')?> · <?=count($gens)?> backup<?=count($gens) === 1 ? '' : 's'?><?=empty($src['configured']) ? ' · no longer selected for backup' : ''?></p></div></header>
+    <div class="sp-section-body sp-table-wrap">
+      <?php if (!$gens): ?><p class="sp-hint" style="padding:1rem 0">No backups of this source.</p><?php else: ?>
+      <table class="sp-gens">
+        <thead><tr><th>Taken</th><th>Contents</th><th></th><th></th></tr></thead>
+        <tbody>
+        <?php foreach ($gens as $g):
+          $paths = array_column($g['members'] ?? [], 'path');
+          $nested = count($paths) - 1; ?>
+          <tr data-sp-gen="<?=$h($g['stamp'])?>" data-sp-paths="<?=$h(json_encode($paths, JSON_UNESCAPED_SLASHES))?>">
+            <td><div class="sp-gen-date"><?=$h(date('d.m.Y H:i', (int)$g['time']))?></div><div class="sp-gen-ago"><?=$h(sp_ui_ago((int)$g['time'], $now))?></div></td>
+            <td><?=$h($g['mode'] === 'whole pool' ? 'whole pool'.($nested > 0 ? ' + '.$nested.' subvolume'.($nested === 1 ? '' : 's') : '') : 'subvolume')?></td>
+            <td><?=!empty($g['newest']) ? '<span class="sp-tag sp-tag-new">latest</span>' : ''?><?=!empty($g['protected']) ? '<span class="sp-tag" title="The next backup of this source is built on it, so it is kept until a newer one replaces it.">base for next backup</span>' : ''?></td>
+            <td class="sp-gen-actions">
+              <button type="button" class="sp-btn" data-sp-r-open>Restore…</button>
+              <button type="button" class="sp-btn sp-btn-danger" data-sp-del<?=!empty($g['protected']) ? ' disabled title="Needed for the next incremental backup; it can be deleted once a newer backup has replaced it."' : ''?>>Delete</button>
+            </td>
+          </tr>
+        <?php endforeach; ?>
+        </tbody>
+      </table>
+      <?php endif; ?>
+    </div>
+  </div>
+  <?php endforeach; endif; ?>
+</section>
+
+<!-- ============================== Log ============================== -->
+<section class="sp-panel" data-sp-panel="log" role="tabpanel">
+  <div class="sp-section">
+    <header>
+      <div><h3>Log</h3><p>The live log is kept in memory and starts over after a reboot. The output of the last backup, and of the last failed one, is kept on the flash drive.</p></div>
+      <div class="sp-seg" role="radiogroup" aria-label="Which log">
+        <input type="radio" id="sp-log-live" name="sp-log-pick" value="live" checked><label for="sp-log-live">Live</label>
+        <input type="radio" id="sp-log-backup" name="sp-log-pick" value="backup"><label for="sp-log-backup">Last backup</label>
+        <input type="radio" id="sp-log-failed" name="sp-log-pick" value="failed"><label for="sp-log-failed">Last failed backup</label>
+      </div>
+    </header>
+    <?php foreach (['live' => $logLive, 'backup' => $logBackup, 'failed' => $logFailed] as $k => $txt): ?>
+    <?php if ($txt !== null && $txt !== ''): ?><pre class="sp-log" data-sp-log="<?=$k?>"<?=$k === 'live' ? '' : ' hidden'?>><?=$h($txt)?></pre>
+    <?php else: ?><p class="sp-log-empty" data-sp-log="<?=$k?>"<?=$k === 'live' ? '' : ' hidden'?>><?=$k === 'failed' ? 'No backup has failed since this version was installed.' : 'Nothing logged yet.'?></p><?php endif; ?>
+    <?php endforeach; ?>
+  </div>
+</section>
+
+<form method="POST" action="/update.php" target="progressFrame" class="sp-dyn-form" id="sp-act-dyn" hidden><input type="hidden" name="csrf_token" value="<?=$h($csrf)?>"><input type="hidden" name="#command" value="/plugins/storage.policy/scripts/web-action.php"><input type="hidden" name="#arg[1]" value=""><input type="hidden" name="#arg[2]" value=""><input type="hidden" name="#arg[3]" value=""><input type="hidden" name="#arg[4]" value=""><input type="hidden" name="#arg[5]" value=""><input type="hidden" name="#arg[6]" value=""></form>
+<?php foreach ($actionForms as $action => $label): ?>
+<form method="POST" action="/update.php" target="progressFrame" class="sp-action-form" id="sp-act-<?=$h($action)?>" data-sp-label="<?=$h($label)?>" hidden><input type="hidden" name="csrf_token" value="<?=$h($csrf)?>"><input type="hidden" name="#command" value="/plugins/storage.policy/scripts/web-action.php"><input type="hidden" name="#arg[1]" value="<?=$h($action)?>"><input type="hidden" name="#arg[2]" value=""></form>
+<?php endforeach; ?>
+</div>
+
+<script>
+(function(){
+  const root=document.getElementById('sp-root');
+  const tabs=[...root.querySelectorAll('[data-sp-tab]')];
+  const panels=[...root.querySelectorAll('[data-sp-panel]')];
+  const applyBar=root.querySelector('[data-sp-apply]');
+  const settingsTabs=['cache','torrents','backup','general'];
+  function show(name,focus){
+    if(!panels.some(p=>p.dataset.spPanel===name)) name='overview';
+    panels.forEach(p=>p.classList.toggle('sp-active',p.dataset.spPanel===name));
+    tabs.forEach(b=>{const on=b.dataset.spTab===name;b.setAttribute('aria-selected',on?'true':'false');b.tabIndex=on?0:-1;if(on&&focus)b.focus();});
+    if(applyBar) applyBar.hidden=!settingsTabs.includes(name);
+    try{sessionStorage.setItem('storage-policy-tab',name);}catch(e){}
+    if(location.hash&&location.hash!=='#'+name) history.replaceState(null,'',location.pathname+location.search);
+  }
+  tabs.forEach((b,i)=>{
+    b.addEventListener('click',()=>show(b.dataset.spTab));
+    b.addEventListener('keydown',e=>{const d=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0;if(d){e.preventDefault();show(tabs[(i+d+tabs.length)%tabs.length].dataset.spTab,true);}});
+  });
+  root.querySelectorAll('[data-sp-goto]').forEach(b=>b.addEventListener('click',()=>{show(b.dataset.spGoto);root.scrollIntoView({block:'start'});}));
+
+  /* Show only the fields of the chosen torrent client. */
+  function syncClient(){
+    const pick=root.querySelector('input[name="TORRENT_CLIENT"]:checked');
+    const client=pick?pick.value:'qbittorrent';
+    root.querySelectorAll('[data-sp-client]').forEach(r=>{r.hidden=r.dataset.spClient!==client;});
+  }
+  root.querySelectorAll('input[name="TORRENT_CLIENT"]').forEach(r=>r.addEventListener('change',syncClient));
+  syncClient();
+
+  /* Dim a policy's settings while its switch is Off (they stay editable). */
+  function syncOff(){
+    ['CACHE_ENABLED','TORRENT_ENABLED','BACKUP_ENABLED'].forEach(name=>{
+      const on=root.querySelector('input[name="'+name+'"][value="yes"]');
+      const sec=on&&on.closest('.sp-section'); if(sec) sec.classList.toggle('sp-off',!on.checked);
+    });
+  }
+  root.querySelectorAll('input[name$="_ENABLED"]').forEach(r=>r.addEventListener('change',syncOff));
+  syncOff();
+
+  /* Live threshold marker next to the percentage inputs. */
+  root.querySelectorAll('[data-sp-thresh]').forEach(box=>{
+    const input=root.querySelector('input[name="'+box.dataset.spThresh+'"]');
+    const mark=box.querySelector('.sp-bar-mark'); const bar=box.querySelector('.sp-bar');
+    if(!input) return;
+    input.addEventListener('input',()=>{
+      const n=Math.max(0,Math.min(100,Number(input.value)||0));
+      if(mark){mark.style.left=n+'%';}
+      if(bar){const fill=bar.querySelector('.sp-bar-fill');const used=fill?parseFloat(fill.style.width)||0:0;bar.classList.toggle('sp-bar-warm',used>=n&&box.dataset.spThresh==='CACHE_THRESHOLD_PERCENT');bar.classList.toggle('sp-bar-hot',used>=n&&box.dataset.spThresh!=='CACHE_THRESHOLD_PERCENT');}
+    });
+  });
+
+  /* Backup sources: ticked boxes are written to the hidden BACKUP_SOURCES. */
+  const srcHidden=document.getElementById('sp-backup_sources');
+  const picks=root.querySelector('[data-sp-picks]');
+  const srcSummary=root.querySelector('[data-sp-src-summary]');
+  function renderSources(){
+    if(!srcHidden||!picks) return;
+    const on=[...picks.querySelectorAll('input[data-sp-src]')].filter(c=>c.checked);
+    picks.querySelectorAll('.sp-pick').forEach(l=>l.classList.toggle('sp-picked',l.querySelector('input').checked));
+    srcHidden.value=on.map(c=>c.dataset.spSrc).join(';');
+    if(srcSummary) srcSummary.textContent=on.length?on.length+' source'+(on.length>1?'s':'')+' selected.':'Nothing selected: the backup has nothing to copy.';
+  }
+  if(picks){
+    picks.addEventListener('change',()=>{renderSources();syncDirtySoon();});
+    const addBtn=root.querySelector('[data-sp-src-add]'); const addIn=document.getElementById('sp-src-custom');
+    if(addBtn&&addIn) addBtn.addEventListener('click',()=>{
+      const path=addIn.value.trim().replace(/\/+$/,'');
+      if(!/^\/mnt\/[A-Za-z0-9._-]+\/[^;|]+$/.test(path)){addIn.classList.add('sp-invalid');addIn.focus();return;}
+      addIn.classList.remove('sp-invalid');
+      let name=path.split('/').slice(2).join('-').replace(/[^A-Za-z0-9._-]+/g,'-').replace(/^[^A-Za-z0-9]+/,'')||'source';
+      const taken=new Set([...picks.querySelectorAll('input[data-sp-src]')].map(c=>c.dataset.spSrc.split('|')[0]));
+      let n=name,k=2; while(taken.has(n)) n=name+'-'+(k++);
+      const lab=document.createElement('label'); lab.className='sp-pick sp-picked';
+      const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=true; cb.dataset.spSrc=n+'|'+path;
+      const main=document.createElement('span'); main.className='sp-pick-main';
+      const bb=document.createElement('b'); bb.textContent=n; const ii=document.createElement('i'); ii.textContent='subvolume · '+path;
+      main.append(bb,ii); lab.append(cb,main); picks.append(lab); addIn.value='';
+      renderSources(); syncDirtySoon();
+    });
+  }
+  renderSources();
+
+  function syncDirtySoon(){ setTimeout(()=>{ if(typeof syncDirty==='function') syncDirty(); },0); }
+  /* Unsaved-change tracking for the Apply bar. */
+  const form=document.getElementById('sp-settings-form');
+  const applyText=root.querySelector('[data-sp-apply-text]');
+  const resetBtn=root.querySelector('[data-sp-reset]');
+  const snapshot=()=>JSON.stringify([...new FormData(form).entries()].filter(([k])=>!k.startsWith('#')&&k!=='csrf_token'));
+  const initial=snapshot();
+  function syncDirty(){
+    const dirty=snapshot()!==initial;
+    applyBar.classList.toggle('sp-dirty',dirty);
+    applyText.textContent=dirty?'Unsaved changes':'All changes saved.';
+    resetBtn.disabled=!dirty;
+    // Unraid keeps Apply disabled until it sees an edit; follow our own tracking
+    // (a restored draft is a change too).
+    form.querySelectorAll('input[type="submit"]').forEach(b=>{b.disabled=!dirty;});
+  }
+  form.addEventListener('input',syncDirty); form.addEventListener('change',syncDirty); syncDirty();
+  resetBtn.addEventListener('click',()=>{form.reset();syncClient();syncOff();renderSources();syncDirty();});
+  window.addEventListener('beforeunload',e=>{if(snapshot()!==initial&&!form.dataset.spSubmitting){e.preventDefault();e.returnValue='';}});
+
+  /* Log picker. */
+  root.querySelectorAll('input[name="sp-log-pick"]').forEach(r=>r.addEventListener('change',()=>{
+    root.querySelectorAll('[data-sp-log]').forEach(l=>{l.hidden=l.dataset.spLog!==r.value;});
+  }));
+  root.querySelectorAll('pre.sp-log').forEach(p=>{p.scrollTop=p.scrollHeight;});
+
+  /* Actions and Apply: native POST to /update.php (CSRF), result polled by request id. */
+  const feedback=root.querySelector('[data-sp-feedback]');
+  const fbTitle=root.querySelector('[data-sp-feedback-title]');
+  const fbText=root.querySelector('[data-sp-feedback-text]');
+  function setFeedback(state,title,text){
+    feedback.hidden=false;
+    feedback.className='sp-feedback sp-feedback-'+state;
+    fbTitle.textContent=title; fbText.textContent=text||'';
+    feedback.scrollIntoView({block:'nearest'});
+  }
+  let invalid=null;
+  function clearInvalid(){ if(invalid){invalid.classList.remove('sp-invalid');invalid.removeAttribute('aria-invalid');invalid=null;} }
+  function markInvalid(field){
+    clearInvalid();
+    if(typeof field!=='string'||!field) return;
+    const ctl=[...document.getElementsByName(field)].find(x=>x.form===form);
+    if(!ctl) return;
+    const panel=ctl.closest('[data-sp-panel]'); if(panel) show(panel.dataset.spPanel);
+    const target=ctl.type==='radio'?ctl.closest('.sp-seg'):ctl;
+    target.classList.add('sp-invalid'); ctl.setAttribute('aria-invalid','true'); invalid=target;
+    target.scrollIntoView({block:'center'}); try{ctl.focus({preventScroll:true});}catch(e){}
+  }
+  const statusUrl='/plugins/storage.policy/scripts/web-action-status.php';
+  const startupMs=10000, overallMs=1800000, pollMs=500, pendingKey='storage-policy-pending-action', pendingMaxMs=3600000;
+  const remember=(id,label)=>{try{sessionStorage.setItem(pendingKey,JSON.stringify({requestId:id,label,startedAt:Date.now()}));}catch(e){}};
+  const forget=id=>{try{const it=JSON.parse(sessionStorage.getItem(pendingKey)||'null');if(!id||!it||it.requestId===id)sessionStorage.removeItem(pendingKey);}catch(e){try{sessionStorage.removeItem(pendingKey);}catch(_){}}};
+  function newId(){
+    if(window.crypto&&crypto.randomUUID) return crypto.randomUUID();
+    const b=new Uint8Array(16); crypto.getRandomValues(b); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+    const x=[...b].map(v=>v.toString(16).padStart(2,'0')).join('');
+    return x.slice(0,8)+'-'+x.slice(8,12)+'-'+x.slice(12,16)+'-'+x.slice(16,20)+'-'+x.slice(20);
+  }
+  /* Unraid reloads the page after /update.php: keep what was typed so a
+     rejected Apply can be corrected instead of re-entered. */
+  const draftKey='storage-policy-draft';
+  function saveDraft(){try{sessionStorage.setItem(draftKey,JSON.stringify([...new FormData(form).entries()].filter(([k])=>!k.startsWith('#')&&k!=='csrf_token')));}catch(e){}}
+  function dropDraft(){try{sessionStorage.removeItem(draftKey);}catch(e){}}
+  function restoreDraft(){
+    let entries=null; try{entries=JSON.parse(sessionStorage.getItem(draftKey)||'null');}catch(e){}
+    dropDraft(); if(!Array.isArray(entries)) return;
+    const vals=new Map(entries);
+    [...form.elements].forEach(el=>{
+      if(!el.name||el.name.startsWith('#')||el.name==='csrf_token') return;
+      if(el.type==='radio') el.checked=vals.get(el.name)===el.value;
+      else if(el.type==='checkbox') el.checked=vals.has(el.name);
+      else if(vals.has(el.name)&&el.type!=='password') el.value=vals.get(el.name);
+    });
+    syncClient(); syncOff(); renderSources(); syncDirty();
+  }
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const textOf=(s,fb)=>(typeof s.output==='string'&&s.output.trim())||(typeof s.message==='string'&&s.message.trim())||fb;
+  function setBusy(btns,busy){btns.forEach(b=>{b.disabled=busy;});}
+  async function poll(id,label,btns){
+    const t0=Date.now(); let seen=false, lastErr='';
+    while(Date.now()-t0<overallMs){
+      try{
+        const r=await fetch(statusUrl+'?id='+encodeURIComponent(id),{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+        const s=await r.json();
+        if(r.status===404&&s&&s.error==='not_found'){
+          if(!seen&&Date.now()-t0>=startupMs){setFeedback('error',label+' did not start','The server did not pick up the request. Reload the page and try again; if it keeps failing, check the Unraid system log.');forget(id);setBusy(btns,false);return;}
+          await sleep(pollMs); continue;
+        }
+        if(!r.ok) throw new Error(s&&s.error?s.error:'HTTP '+r.status);
+        seen=true;
+        if(s.state==='success'){setFeedback('success',label+' — done',textOf(s,'Done.'));forget(id);setBusy(btns,false);if(label==='Apply'){dropDraft();setTimeout(()=>location.reload(),900);}else if(reloadAfter(id)){setTimeout(()=>location.reload(),1200);}return;}
+        if(s.state==='error'){setFeedback('error',label+' — failed',textOf(s,'Failed without a message.').replace(/^Storage Policy validation error: /m,''));if(label==='Apply')restoreDraft();markInvalid(s.field);forget(id);setBusy(btns,false);delete form.dataset.spSubmitting;return;}
+        if(s.state==='queued'){setFeedback('success',label+' — started',textOf(s,'Started in the background.')+'\n\nProgress is written to the log.');forget(id);setBusy(btns,false);return;}
+        setFeedback('running',label+' — running…',textOf(s,'Working…'));
+      }catch(e){
+        lastErr=e&&e.message?e.message:String(e);
+        if(!seen&&Date.now()-t0>=startupMs){setFeedback('error',label+' — no answer','Could not read the result: '+lastErr);forget(id);setBusy(btns,false);return;}
+      }
+      await sleep(pollMs);
+    }
+    setFeedback('error',label+' — timed out','No result after 30 minutes.'+(lastErr?' Last error: '+lastErr:''));forget(id);setBusy(btns,false);
+  }
+  const reloadKey='storage-policy-reload';
+  function reloadAfter(id){try{const r=sessionStorage.getItem(reloadKey)===id;if(r)sessionStorage.removeItem(reloadKey);return r;}catch(e){return false;}}
+  function submit(f,label,btns){
+    clearInvalid();
+    const idField=f.querySelector('input[name="#arg[2]"]');
+    const id=newId(); idField.value=id;
+    setBusy(btns,true); setFeedback('running',label+' — running…','Sent to the server…'); remember(id,label);
+    if(f===form){f.dataset.spSubmitting='1';saveDraft();}
+    if(f.dataset.spReload==='1'){try{sessionStorage.setItem(reloadKey,id);}catch(e){}}
+    HTMLFormElement.prototype.submit.call(f);
+    void poll(id,label,btns);
+  }
+  root.querySelectorAll('.sp-action-form').forEach(f=>f.addEventListener('submit',e=>{
+    e.preventDefault();
+    const btns=[...root.querySelectorAll('button[form="'+f.id+'"]')];
+    submit(f,f.dataset.spLabel||'Action',btns);
+  }));
+  form.addEventListener('submit',e=>{e.preventDefault();submit(form,'Apply',[...form.querySelectorAll('input[type="submit"]')]);});
+
+  /* Restore / manage tab. */
+  const dyn=document.getElementById('sp-act-dyn');
+  function runDyn(args,label,btns,reload){
+    ['#arg[1]','#arg[3]','#arg[4]','#arg[5]','#arg[6]'].forEach((k,i)=>{dyn.querySelector('input[name="'+k+'"]').value=args[i]||'';});
+    dyn.dataset.spReload=reload?'1':'';
+    submit(dyn,label,btns);
+  }
+  root.querySelectorAll('[data-sp-dyn]').forEach(b=>b.addEventListener('click',()=>runDyn([b.dataset.spDyn],b.dataset.spLabel||b.textContent,[b],b.dataset.spReload==='1')));
+  const rPanel=root.querySelector('[data-sp-restore]');
+  const rDisk=document.getElementById('sp-r-disk'), rFolder=document.getElementById('sp-r-folder'), rPath=document.getElementById('sp-r-path');
+  const rResult=root.querySelector('[data-sp-r-result]'), rNote=root.querySelector('[data-sp-r-note]'), rTitle=root.querySelector('[data-sp-r-title]');
+  let rSel=null;
+  function rPart(){ const p=root.querySelector('input[name="sp-r-what"]:checked'); return p&&p.value==='part'; }
+  function rUpdate(){
+    if(!rSel||!rDisk) return;
+    rPath.hidden=!rPart();
+    const folder=rFolder.value.trim().replace(/^\/+|\/+$/g,'');
+    const target='/mnt/'+rDisk.value+'/'+folder;
+    rResult.textContent=folder?target+(rPart()&&rPath.value.trim()?'/'+rPath.value.trim().replace(/^\/+|\/+$/g,'').split('/').pop():'/'):'Enter a folder name.';
+    const opt=rDisk.selectedOptions[0]; const fs=opt?opt.dataset.fs:'';
+    rNote.textContent=rPart()?'The folder or file is copied with owners, permissions and attributes.':fs==='btrfs'?'Btrfs: the pool layout is rebuilt with writable subvolumes.':'Not Btrfs: files are copied with owners, permissions and attributes; subvolumes become plain folders.';
+  }
+  root.querySelectorAll('[data-sp-r-open]').forEach(b=>b.addEventListener('click',()=>{
+    const tr=b.closest('tr'), sec=b.closest('[data-sp-source]');
+    rSel={name:sec.dataset.spSource,stamp:tr.dataset.spGen};
+    rTitle.textContent=rSel.name+' from '+tr.querySelector('.sp-gen-date').textContent;
+    rFolder.value='restore/'+rSel.name+'-'+rSel.stamp;
+    const dl=document.getElementById('sp-r-paths'); dl.textContent='';
+    try{JSON.parse(tr.dataset.spPaths).filter(x=>x!=='/').forEach(x=>{const o=document.createElement('option');o.value=x;dl.append(o);});}catch(e){}
+    rPanel.hidden=false; rUpdate(); rPanel.scrollIntoView({block:'start',behavior:'smooth'}); rDisk.focus();
+  }));
+  if(rPanel){
+    [rDisk,rFolder,rPath].forEach(el=>el&&el.addEventListener('input',rUpdate));
+    rDisk&&rDisk.addEventListener('change',rUpdate);
+    root.querySelectorAll('input[name="sp-r-what"]').forEach(r=>r.addEventListener('change',rUpdate));
+    root.querySelector('[data-sp-r-cancel]').addEventListener('click',()=>{rPanel.hidden=true;});
+    root.querySelector('[data-sp-r-start]').addEventListener('click',e=>{
+      const folder=rFolder.value.trim().replace(/^\/+|\/+$/g,'');
+      if(!rSel||!folder||/(^|\/)\.\.?(\/|$)/.test(folder)){rFolder.classList.add('sp-invalid');rFolder.focus();return;}
+      rFolder.classList.remove('sp-invalid');
+      const part=rPart()?rPath.value.trim().replace(/^\/+|\/+$/g,''):'';
+      if(rPart()&&!part){rPath.classList.add('sp-invalid');rPath.focus();return;}
+      runDyn(['restore',rSel.name,rSel.stamp,'/mnt/'+rDisk.value+'/'+folder,part],'Restore '+rSel.name,[e.currentTarget],false);
+    });
+  }
+  /* Delete needs a second click within 6 s. */
+  root.querySelectorAll('[data-sp-del]').forEach(b=>b.addEventListener('click',()=>{
+    if(!b.classList.contains('sp-armed')){
+      b.classList.add('sp-armed'); b.textContent='Confirm delete';
+      setTimeout(()=>{b.classList.remove('sp-armed');b.textContent='Delete';},6000); return;
+    }
+    const tr=b.closest('tr'), sec=b.closest('[data-sp-source]');
+    runDyn(['delete-backup',sec.dataset.spSource,tr.dataset.spGen],'Delete '+sec.dataset.spSource+' backup of '+tr.querySelector('.sp-gen-date').textContent,[b],true);
+  }));
+
+  let first='overview'; try{first=sessionStorage.getItem('storage-policy-tab')||first;}catch(e){}
+  const hashTab=(location.hash||'').replace('#','');
+  if(panels.some(p=>p.dataset.spPanel===hashTab)) first=hashTab;
+  show(first==='status'?'overview':first==='advanced'?'general':first);
+  (function restore(){
+    let it=null; try{it=JSON.parse(sessionStorage.getItem(pendingKey)||'null');}catch(e){forget();return;}
+    if(!it||typeof it.requestId!=='string'||typeof it.label!=='string') return;
+    if(Date.now()-Number(it.startedAt)>pendingMaxMs){forget(it.requestId);return;}
+    setFeedback('running',it.label+' — running…','Picking up the result…'); void poll(it.requestId,it.label,[]);
+  })();
+})();
+</script>

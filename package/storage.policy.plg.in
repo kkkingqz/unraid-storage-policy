@@ -1,0 +1,74 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name "storage.policy">
+<!ENTITY author "OpenAI / user-local build">
+<!ENTITY version "@VERSION@">
+]>
+<PLUGIN name="&name;" Title="Storage Policy" author="&author;" version="&version;" launch="Settings/StoragePolicy" min="7.2.1" icon="storage.policy.png">
+<DESCRIPTION><![CDATA[
+Coordinates SSD write-cache draining, qBittorrent/Deluge seeding-to-archive policy, and whole-pool or explicit-subvolume Btrfs send/receive backups with optional restic for explicit subvolumes, while batching ARRAY spin-ups.
+]]></DESCRIPTION>
+<CHANGES><![CDATA[
+@CHANGES@
+]]></CHANGES>
+
+<FILE Name="/boot/config/plugins/&name;/&name;-&version;-x86_64-1.txz.b64">
+<INLINE>@TXZ_B64@</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE><![CDATA[
+set -e
+cfgdir="/boot/config/plugins/storage.policy"
+lockdir=/var/run/storage.policy
+mkdir -p "$lockdir"
+chmod 0700 "$lockdir" 2>/dev/null || true
+exec 9>"$lockdir/manual-job.lock"
+flock -w 30 9 || { echo "Storage Policy install/upgrade refused: a manual job is still active." >&2; exit 4; }
+exec 8>"$lockdir/controller.lock"
+flock -w 30 8 || { echo "Storage Policy install/upgrade refused: controller maintenance is still active." >&2; exit 4; }
+exec 7>"$lockdir/backup.lock"
+flock -w 30 7 || { echo "Storage Policy install/upgrade refused: a backup is still running." >&2; exit 4; }
+exec 6>"$lockdir/torrent-job.lock"
+flock -w 30 6 || { echo "Storage Policy install/upgrade refused: a torrent archive job is still running." >&2; exit 4; }
+pkg="$cfgdir/storage.policy-@VERSION@-x86_64-1.txz"
+b64="$pkg.b64"
+mkdir -p "$cfgdir"
+base64 -d "$b64" > "$pkg" 2>/dev/null || base64 -D "$b64" > "$pkg"
+rm -f "$b64"
+printf '%s  %s\n' '@SHA256@' "$pkg" | sha256sum -c -
+upgradepkg --install-new --reinstall "$pkg"
+find "$cfgdir" -maxdepth 1 -type f -name 'storage.policy-*.txz' ! -name "$(basename "$pkg")" -delete 2>/dev/null || true
+echo "Storage Policy @VERSION@ installed. Open Settings -> User Utilities -> Storage Policy."
+]]></INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE><![CDATA[
+cfgdir="/boot/config/plugins/storage.policy"
+lockdir=/var/run/storage.policy
+mkdir -p "$lockdir"
+chmod 0700 "$lockdir" 2>/dev/null || true
+exec 9>"$lockdir/manual-job.lock"
+flock -w 30 9 || { echo "Storage Policy uninstall refused: a manual job is still active." >&2; exit 4; }
+exec 8>"$lockdir/controller.lock"
+flock -w 30 8 || { echo "Storage Policy uninstall refused: controller maintenance is still active." >&2; exit 4; }
+exec 7>"$lockdir/backup.lock"
+flock -w 30 7 || { echo "Storage Policy uninstall refused: a backup is still running." >&2; exit 4; }
+exec 6>"$lockdir/torrent-job.lock"
+flock -w 30 6 || { echo "Storage Policy uninstall refused: a torrent archive job is still running." >&2; exit 4; }
+rm -f "$cfgdir/storage.policy.cron"
+if [ -x /usr/local/sbin/update_cron ]; then
+  /usr/local/sbin/update_cron || true
+fi
+for p in /var/log/packages/storage.policy-*; do
+  [ -e "$p" ] || continue
+  removepkg "$(basename "$p")" >/dev/null 2>&1 || true
+done
+rm -rf /usr/local/emhttp/plugins/storage.policy /var/tmp/storage.policy
+rm -f "$cfgdir"/storage.policy-*.txz "$cfgdir"/storage.policy-*.txz.b64
+chmod 0600 "$cfgdir/storage.policy.cfg" 2>/dev/null || true
+echo "Storage Policy uninstalled. Persistent settings and backup state are preserved in $cfgdir."
+]]></INLINE>
+</FILE>
+</PLUGIN>

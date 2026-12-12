@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+export SP_PLUGIN_DIR=${SP_PLUGIN_DIR:-$PLUGIN_DIR}
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/common.sh"
+sp_load_config
+sp_http_base_url_valid "${TORRENT_URL:-}" || { sp_die "TORRENT_URL is not a safe HTTP(S) base URL"; exit 2; }
+
+client=${TORRENT_CLIENT:-}
+[[ "$client" =~ ^[a-z0-9._-]+$ ]] || { sp_die "unsupported torrent client: $client"; exit 2; }
+manifest="$SELF_DIR/adapters/$client.manifest"
+[[ -r "$manifest" ]] || { sp_die "unsupported torrent client: $client"; exit 2; }
+# shellcheck disable=SC1090
+source "$manifest"
+[[ "${ID:-}" == "$client" && -n "${SCRIPT:-}" ]] || { sp_die "invalid torrent adapter manifest: $manifest"; exit 2; }
+adapter="$SELF_DIR/adapters/$SCRIPT"
+[[ -x "$adapter" ]] || { sp_die "torrent adapter is not executable: $adapter"; exit 2; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  health)
+    "$adapter" "$cmd" "$@"
+    ;;
+  pause|resume|remove)
+    (( $# > 0 )) || { sp_die "missing torrent id"; exit 2; }
+    for id in "$@"; do
+      [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { sp_die "unsafe torrent id: $id"; exit 2; }
+    done
+    "$adapter" "$cmd" "$@"
+    ;;
+  list)
+    export SP_TORRENT_CONTAINER_ROOT=${TORRENT_CONTAINER_ROOT:-}
+    export SP_TORRENT_HOST_ROOT=${TORRENT_HOST_ROOT:-}
+    "$adapter" list | "$PHP_BIN" "$SELF_DIR/map-paths.php"
+    ;;
+  *) sp_die "unsupported torrent client command: $cmd"; exit 2;;
+esac

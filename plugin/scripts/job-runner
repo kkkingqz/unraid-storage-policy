@@ -1,0 +1,72 @@
+#!/bin/bash
+set -uo pipefail
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+
+CONTROLLER_BIN=${SP_CONTROLLER_BIN:-$PLUGIN_DIR/scripts/controller}
+BACKUP_POLICY_BIN=${SP_BACKUP_POLICY_BIN:-$PLUGIN_DIR/core/backup-policy.sh}
+RUNTIME_DIR=${SP_RUNTIME_DIR:-/var/tmp/storage.policy}
+STATUS_FILE="$RUNTIME_DIR/manual-job.json"
+LOCK_DIR=${SP_LOCK_DIR:-/var/run/storage.policy}
+mkdir -p "$RUNTIME_DIR" "$LOCK_DIR" || exit 1
+chmod 0700 "$RUNTIME_DIR" "$LOCK_DIR" 2>/dev/null || exit 1
+
+action=${1:-}
+ack_file=${2:-}
+shift 2 2>/dev/null || shift $#
+case "$action" in
+  maintenance) cmd=("$CONTROLLER_BIN" maintenance);;
+  archive-now) cmd=("$CONTROLLER_BIN" archive-now);;
+  backup-now) cmd=("$CONTROLLER_BIN" backup-now);;
+  prune-now) cmd=("$CONTROLLER_BIN" prune-now);;
+  install-restic) cmd=("$CONTROLLER_BIN" install-restic);;
+  restore) (( $# >= 3 && $# <= 4 )) || { printf 'storage.policy: restore needs SOURCE BACKUP FOLDER [PATH]\n' >&2; exit 2; }; cmd=("$CONTROLLER_BIN" restore "$@");;
+  *) printf 'storage.policy: unsupported background job: %s\n' "$action" >&2; exit 2;;
+esac
+
+
+write_ack() {
+  local state=$1 tmp
+  [[ -n "$ack_file" ]] || return 0
+  case "$ack_file" in
+    "$RUNTIME_DIR"/*) ;;
+    *) printf 'storage.policy: invalid job ack path\n' >&2; return 1;;
+  esac
+  [[ -f "$ack_file" && ! -L "$ack_file" ]] || return 0
+  tmp="$ack_file.tmp.$$"
+  printf '%s\n' "$state" > "$tmp" || return 1
+  chmod 0600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$ack_file"
+}
+
+for bin in "${cmd[0]}"; do
+  [[ -f "$bin" && -x "$bin" ]] || { printf 'storage.policy: executable not found: %s\n' "$bin" >&2; exit 127; }
+done
+
+exec 9>"$LOCK_DIR/manual-job.lock" || exit 1
+if ! flock -n 9; then
+  write_ack busy || true
+  printf 'storage.policy: another manual job is already running\n' >&2
+  exit 4
+fi
+write_ack started || { printf 'storage.policy: could not acknowledge manual job start\n' >&2; exit 1; }
+
+write_status() {
+  local state=$1 rc=${2:-} now tmp
+  now=$(date +%s)
+  tmp="$STATUS_FILE.tmp.$$"
+  ACTION="$action" STATE="$state" RC="$rc" NOW="$now" PID="$$" php -r '
+    $rc=getenv("RC");
+    $d=["action"=>getenv("ACTION"),"state"=>getenv("STATE"),"pid"=>(int)getenv("PID"),"updated_at"=>(int)getenv("NOW")];
+    if ($rc!=="") $d["rc"]=(int)$rc;
+    echo json_encode($d, JSON_UNESCAPED_SLASHES),"\n";
+  ' > "$tmp" && mv -f -- "$tmp" "$STATUS_FILE"
+}
+
+write_status running
+printf 'storage.policy: manual job %s started (pid %s)\n' "$action" "$$"
+"${cmd[@]}"
+rc=$?
+write_status finished "$rc"
+printf 'storage.policy: manual job %s finished rc=%s\n' "$action" "$rc"
+exit "$rc"

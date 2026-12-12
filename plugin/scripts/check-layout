@@ -1,0 +1,183 @@
+#!/bin/bash
+set -uo pipefail
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+export SP_PLUGIN_DIR=${SP_PLUGIN_DIR:-$PLUGIN_DIR}
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/common.sh"
+sp_load_config || exit 2
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/unraid.sh"
+
+failures=0
+ok(){ printf 'OK   %s\n' "$*"; }
+warn(){ printf 'WARN %s\n' "$*"; }
+bad(){ printf 'FAIL %s\n' "$*" >&2; failures=$((failures+1)); }
+
+mnt_root=${UNRAID_MNT_ROOT:-/mnt}
+mnt_root=${mnt_root%/}
+# Diagnostics must not spin up sleeping ARRAY disks: checks that read ARRAY paths
+# are skipped (WARN) while the disks they need are spun down per Unraid's cache.
+array_awake=0
+array_is_active_cached && array_awake=1
+
+if unraid_array_started; then ok 'array is started'; else warn 'array is not started: scheduled checks are paused and manual jobs refuse to run'; fi
+
+if sp_bool_yes "${CACHE_ENABLED:-yes}"; then
+  cache_path="$mnt_root/${CACHE_POOL:-}"
+  if [[ -d "$cache_path" ]]; then ok "cache pool path exists: $cache_path"; else bad "cache pool not mounted: $cache_path"; fi
+  if pct=$(unraid_pool_usage_percent "${CACHE_POOL:-}" 2>/dev/null); then
+    ok "cache pool cached usage: ${pct}%"
+  else
+    bad "cache pool cached usage unavailable in Unraid state: ${CACHE_POOL:-?}"
+  fi
+  if state=$(unraid_mover_schedule_state 2>/dev/null); then
+    if [[ "$state" == disabled ]]; then
+      ok 'native Unraid mover scheduler is disabled'
+    elif line=$(unraid_mover_cron_line 2>/dev/null); then
+      bad "native Unraid mover scheduler must be Disabled while cache policy owns mover triggering (cron: $line)"
+    else
+      bad "native Unraid mover scheduler must be Disabled while cache policy owns mover triggering (current: $(unraid_mover_schedule_value 2>/dev/null || echo 'Unraid default'))"
+    fi
+  else
+    bad 'native Unraid mover scheduler state is unavailable'
+  fi
+else
+  ok 'cache policy disabled'
+fi
+
+if sp_bool_yes "${TORRENT_ENABLED:-yes}"; then
+  torrent_path="$mnt_root/${TORRENT_POOL:-}"
+  if [[ -d "$torrent_path" ]]; then ok "torrent pool path exists: $torrent_path"; else bad "torrent pool not mounted: $torrent_path"; fi
+  if pct=$(unraid_pool_usage_percent "${TORRENT_POOL:-}" 2>/dev/null); then
+    ok "torrent pool cached usage: ${pct}%"
+  else
+    bad "torrent pool cached usage unavailable in Unraid state: ${TORRENT_POOL:-?}"
+  fi
+  if unraid_torrent_root_valid "${TORRENT_HOST_ROOT:-}" "$mnt_root" "${TORRENT_POOL:-}"; then
+    ok "torrent host root is a strict child of selected pool: $TORRENT_HOST_ROOT"
+  else
+    bad "torrent host root must be a strict child of selected pool: ${TORRENT_HOST_ROOT:-?}"
+  fi
+  if unraid_user_path_is_array_only "${TORRENT_ARCHIVE_ROOT:-}"; then
+    if (( array_awake == 0 )); then
+      ok "torrent archive share is explicitly ARRAY-only: $TORRENT_ARCHIVE_ROOT"
+      warn 'ARRAY disks are spun down: torrent archive root existence not checked'
+    elif [[ -d "${TORRENT_ARCHIVE_ROOT:-}" ]]; then
+      ok "torrent archive share is explicitly ARRAY-only: $TORRENT_ARCHIVE_ROOT"
+    else
+      bad "torrent archive root missing: ${TORRENT_ARCHIVE_ROOT:-?}"
+    fi
+  else
+    bad "torrent archive root is not on an explicitly configured ARRAY-only share: ${TORRENT_ARCHIVE_ROOT:-?}"
+  fi
+else
+  ok 'torrent policy disabled'
+fi
+
+if sp_bool_yes "${BACKUP_ENABLED:-yes}"; then
+  if source_report=$("$PLUGIN_DIR/core/backup-policy.sh" inspect-sources 2>/dev/null); then
+    source_count=0
+    while IFS=$'\t' read -r source_name source_mode member_count extra; do
+      [[ -n "$source_name" && -n "$source_mode" && "$member_count" =~ ^[0-9]+$ && -z "${extra:-}" ]] || { bad 'backup source diagnostics returned malformed source metadata'; continue; }
+      source_count=$((source_count+1))
+      if (( member_count == 1 )); then
+        ok "$source_name: $source_mode, 1 member"
+      else
+        ok "$source_name: $source_mode, $member_count members"
+      fi
+    done <<< "$source_report"
+    (( source_count > 0 )) || bad 'backup source diagnostics returned no sources'
+  else
+    bad 'one or more backup sources are invalid'
+  fi
+  # Subvolumes holding an active swap file cannot be snapshotted and are left out.
+  if [[ -n "${BACKUP_SOURCES:-}" ]]; then
+    # shellcheck source=/dev/null
+    source "$PLUGIN_DIR/lib/btrfs-source.sh"
+    BTRFS_BIN=${BTRFS_BIN:-btrfs}; FINDMNT_BIN=${FINDMNT_BIN:-findmnt}
+    IFS=';' read -r -a sp_src_entries <<< "$BACKUP_SOURCES"
+    for sp_entry in "${sp_src_entries[@]}"; do
+      sp_name=${sp_entry%%|*}; sp_path=${sp_entry#*|}
+      [[ -n "$sp_name" && -d "$sp_path" && "$(backup_source_mode "$sp_path" 2>/dev/null)" == whole-filesystem ]] || continue
+      if sp_swaps=$(backup_swap_subvolume_rels "$(readlink -f -- "$sp_path")" 2>&1); then
+        while IFS= read -r sp_rel; do
+          [[ -n "$sp_rel" ]] && ok "$sp_name: subvolume '$sp_rel' holds an active swap file and is left out of the backup"
+        done <<< "$sp_swaps"
+      else
+        bad "$sp_name: ${sp_swaps#storage.policy: }"
+      fi
+    done
+  fi
+  if [[ -z "${PRE_BACKUP_HOOK:-}" || ( -f "$PRE_BACKUP_HOOK" && -x "$PRE_BACKUP_HOOK" ) ]]; then
+    [[ -n "${PRE_BACKUP_HOOK:-}" ]] && ok "configured pre-backup hook is executable: $PRE_BACKUP_HOOK"
+  else
+    bad "configured pre-backup hook is missing or not executable: ${PRE_BACKUP_HOOK:-?}"
+  fi
+  if [[ -z "${POST_BACKUP_HOOK:-}" || ( -f "$POST_BACKUP_HOOK" && -x "$POST_BACKUP_HOOK" ) ]]; then
+    [[ -n "${POST_BACKUP_HOOK:-}" ]] && ok "configured post-backup hook is executable: $POST_BACKUP_HOOK"
+  else
+    bad "configured post-backup hook is missing or not executable: ${POST_BACKUP_HOOK:-?}"
+  fi
+  case "${BACKUP_BACKEND:-restic}" in
+    btrfs-send)
+      target_disk=$(unraid_array_data_disk_for_path "${BTRFS_BACKUP_ROOT:-}" 2>/dev/null || true)
+      if [[ -n "$target_disk" ]] && unraid_disk_spun_down "$target_disk"; then
+        warn "Btrfs backup target disk $target_disk is spun down: target check skipped (Test backup target checks it on demand)"
+      elif "$PLUGIN_DIR/core/backup-policy.sh" check-target >/dev/null 2>&1; then
+        ok "Btrfs backup target is initialized and safe: ${BTRFS_BACKUP_ROOT:-?}"
+      else
+        bad "Btrfs backup target is not initialized or safe: ${BTRFS_BACKUP_ROOT:-?}"
+      fi
+      ;;
+    restic)
+      sp_bool_yes "${SP_RESTIC_AVAILABLE:-no}" || bad 'the restic backend is disabled in this version; set Backup backend to Btrfs send/receive'
+      if [[ -x "${RESTIC_BIN:-}" ]]; then
+        ok "restic executable: $RESTIC_BIN"
+      else
+        bad "restic executable missing: ${RESTIC_BIN:-?}"
+      fi
+      if unraid_user_path_is_array_only "${RESTIC_REPOSITORY:-}"; then
+        ok "restic repository share is explicitly ARRAY-only: $RESTIC_REPOSITORY"
+      else
+        bad "restic repository is not on an explicitly configured ARRAY-only share: ${RESTIC_REPOSITORY:-?}"
+      fi
+      ;;
+    *) bad "unknown backup backend: ${BACKUP_BACKEND:-?}";;
+  esac
+else
+  ok 'backup policy disabled'
+fi
+
+# update_cron reads /boot/config/plugins/<plg file name without .plg>/*.cron, so
+# the controller tick is scheduled only when the plugin file is storage.policy.plg.
+plugin_registry=${UNRAID_PLUGIN_REGISTRY_DIR:-/var/log/plugins}
+if [[ -d "$plugin_registry" ]]; then
+  if [[ -e "$plugin_registry/storage.policy.plg" || -L "$plugin_registry/storage.policy.plg" ]]; then
+    ok 'plugin file is storage.policy.plg; controller cron is registered by update_cron'
+  else
+    bad "plugin file is not $plugin_registry/storage.policy.plg; Unraid update_cron ignores storage.policy.cron and scheduled ticks never run (reinstall from storage.policy.plg)"
+  fi
+fi
+
+cron_root=${UNRAID_CRON_ROOT:-/etc/cron.d/root}
+if [[ -r "$cron_root" ]]; then
+  if grep -q 'storage\.policy/scripts/controller tick' "$cron_root"; then
+    ok "controller tick is in the active crontab: $(grep -m1 'storage\.policy/scripts/controller tick' "$cron_root" | awk '{print $1,$2,$3,$4,$5}')"
+  else
+    bad "controller tick is missing from $cron_root: scheduled checks never run (Apply the settings or reinstall the plugin)"
+  fi
+fi
+if sp_bool_yes "${ENABLED:-no}"; then ok 'scheduled automation is enabled'; else warn 'scheduled automation is disabled (Storage Policy = Disabled): only manual actions run'; fi
+
+if mover_tuning_is_installed; then
+  warn 'Mover Tuning detected. Storage Policy uses the native Unraid mover on Unraid 7.2.1+.'
+  warn 'Disable Mover Tuning scheduled runs/threshold policy to avoid independent ARRAY wake-ups outside Storage Policy.'
+fi
+
+if (( failures == 0 )); then
+  printf 'Layout check passed.\n'
+  exit 0
+fi
+printf 'Layout check failed with %d problem(s).\n' "$failures" >&2
+exit 1

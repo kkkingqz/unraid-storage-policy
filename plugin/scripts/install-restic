@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+export SP_PLUGIN_DIR=${SP_PLUGIN_DIR:-$PLUGIN_DIR}
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/common.sh"
+if [[ -r "$STORAGE_POLICY_CONF" ]]; then sp_load_config; fi
+
+VERSION=${1:-0.19.1}
+DEST=${2:-${RESTIC_BIN:-/mnt/INTELSSD/tools/restic}}
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { sp_die 'restic version must look like 0.19.1'; exit 2; }
+[[ "$DEST" == /* ]] || { sp_die 'destination must be an absolute path'; exit 2; }
+sp_require_cmd "$CURL_BIN"
+sp_require_cmd sha256sum
+sp_require_cmd bzip2
+
+asset="restic_${VERSION}_linux_amd64.bz2"
+base="https://github.com/restic/restic/releases/download/v${VERSION}"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/storage-policy-restic.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+"$CURL_BIN" -fL --retry 3 --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "$base/$asset"
+"$CURL_BIN" -fL --retry 3 --connect-timeout 15 --max-time 300 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+awk -v a="$asset" '$2==a || $2=="*"a {print}' "$tmp/SHA256SUMS" > "$tmp/checksum"
+[[ -s "$tmp/checksum" ]] || { sp_die "checksum entry not found for $asset"; exit 1; }
+(
+  cd "$tmp"
+  sha256sum -c checksum
+)
+bzip2 -dc "$tmp/$asset" > "$tmp/restic"
+chmod 0755 "$tmp/restic"
+"$tmp/restic" version >/dev/null
+mkdir -p "$(dirname "$DEST")"
+install -m 0755 "$tmp/restic" "$DEST"
+printf 'Installed restic %s to %s\n' "$VERSION" "$DEST"

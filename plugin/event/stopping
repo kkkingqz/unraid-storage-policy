@@ -1,0 +1,7 @@
+#!/bin/bash
+# Array stop (start of cmdStop; emhttpd waits for this script): stop starting new
+# Storage Policy jobs and interrupt a running torrent archive or backup job so it
+# does not keep ARRAY files open and block the unmount. Both resume after the
+# next array start.
+"$(dirname "$0")/../scripts/controller" array-stopping >/dev/null 2>&1 || true
+exit 0

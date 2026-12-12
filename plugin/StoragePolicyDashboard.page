@@ -1,0 +1,196 @@
+Menu="Dashboard:0"
+Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'7.2.1','>=')"
+---
+<?php
+$pluginname = 'storage.policy';
+$csrf = htmlspecialchars((string)($var['csrf_token'] ?? ''), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+$tile = <<<'HTML'
+<tbody id="sp-dashboard-tile" title="Storage Policy">
+<tr><td>
+  <span class="tile-header">
+    <span class="tile-header-left">
+      <img class="sp-dash-logo" src="/plugins/storage.policy/images/storage-policy.svg" alt="" aria-hidden="true">
+      <div class="section">
+        <h3 class="tile-header-main">Storage Policy</h3>
+        <span data-sp="headline">Cache, torrents and backup</span>
+      </div>
+    </span>
+    <span class="tile-header-right">
+      <span class="tile-ctrl"></span>
+      <span class="tile-header-right-controls">
+        <a href="/Settings/StoragePolicy" title="Open Storage Policy" aria-label="Open Storage Policy"><i class="fa fa-cog control"></i></a>
+      </span>
+    </span>
+  </span>
+</td></tr>
+<tr><td>
+<style>
+#sp-dashboard-tile{--sp-fg:var(--text-color,#1c1b1b);--sp-muted:var(--alt-text-color,#7a7a7a);--sp-line:var(--border-color,rgba(128,128,128,.35));--sp-accent:var(--brand-orange,#f15a2c);--sp-good:#2f9e5b;--sp-warn:#d4920f;--sp-bad:#e0474c;--sp-tint2:color-mix(in srgb,var(--sp-fg) 9%,transparent)}
+#sp-dashboard-tile [hidden]{display:none!important}
+#sp-dashboard-tile .sp-dash-logo{width:36px;height:36px;flex:0 0 36px;object-fit:contain}
+#sp-dashboard-tile .sp-dash{display:flex;flex-direction:column;gap:.9rem;padding:.2rem 0 .4rem}
+#sp-dashboard-tile .sp-dash-alert{display:flex;gap:.6rem;align-items:flex-start;padding:.6rem .8rem;border-radius:5px;border-left:3px solid var(--sp-warn);background:color-mix(in srgb,var(--sp-warn) 9%,transparent);font-size:1.2rem;overflow-wrap:anywhere}
+#sp-dashboard-tile .sp-dash-alert.bad{border-left-color:var(--sp-bad);background:color-mix(in srgb,var(--sp-bad) 9%,transparent)}
+#sp-dashboard-tile .sp-dash-block{display:flex;flex-direction:column;gap:.35rem}
+#sp-dashboard-tile .sp-dash-head{display:flex;justify-content:space-between;align-items:baseline;gap:1rem}
+#sp-dashboard-tile .sp-dash-head b{font-weight:600}
+#sp-dashboard-tile .sp-dash-head span{font-variant-numeric:tabular-nums;white-space:nowrap}
+#sp-dashboard-tile .sp-dash-sub{color:var(--sp-muted);font-size:1.15rem;overflow-wrap:anywhere}
+#sp-dashboard-tile .sp-dash-last{font-size:1.15rem;overflow-wrap:anywhere}
+#sp-dashboard-tile .sp-dash-last.fail{color:var(--sp-bad)}
+#sp-dashboard-tile .sp-dash-srcs{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:.25rem .6rem;align-items:center;font-size:1.2rem}
+#sp-dashboard-tile .sp-dash-srcs time{font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+#sp-dashboard-tile .sp-dash-srcs .err{grid-column:2 / -1;color:var(--sp-bad);font-size:1.1rem;overflow-wrap:anywhere}
+#sp-dashboard-tile .sp-dash-bar{position:relative;height:.7rem;border-radius:999px;background:var(--sp-tint2)}
+#sp-dashboard-tile .sp-dash-bar i{display:block;height:100%;border-radius:999px;background:var(--sp-good);width:0}
+#sp-dashboard-tile .sp-dash-bar.warm i{background:var(--sp-warn)}
+#sp-dashboard-tile .sp-dash-bar.hot i{background:var(--sp-bad)}
+#sp-dashboard-tile .sp-dash-bar u{position:absolute;top:-.25rem;bottom:-.25rem;width:2px;margin-left:-1px;background:var(--sp-fg);opacity:.7;text-decoration:none}
+#sp-dashboard-tile .sp-dash-off{color:var(--sp-muted)}
+#sp-dashboard-tile .sp-dot{display:inline-block;width:.65rem;height:.65rem;border-radius:50%;background:var(--sp-muted)}
+#sp-dashboard-tile .sp-dot.ok{background:var(--sp-good)}#sp-dashboard-tile .sp-dot.bad{background:var(--sp-bad)}#sp-dashboard-tile .sp-dot.busy{background:var(--sp-accent)}
+#sp-dashboard-tile .sp-dash-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;border-top:1px solid var(--sp-line);padding-top:.8rem}
+#sp-dashboard-tile .sp-dash-foot button,#sp-dashboard-tile .sp-dash-foot a.button{margin:0;min-width:0;font-size:1rem;padding:6px 10px}
+#sp-dashboard-tile .sp-dash-msg{flex:1 1 100%;font-size:1.15rem;color:var(--sp-muted);min-height:1.4em;overflow-wrap:anywhere}
+</style>
+<div class="sp-dash">
+  <div data-sp="alert" class="sp-dash-alert" hidden></div>
+  <div class="sp-dash-block">
+    <div class="sp-dash-head"><b>Write cache</b><span data-sp="cache-pct">—</span></div>
+    <div class="sp-dash-bar" data-sp="cache-bar"><i></i><u></u></div>
+    <div class="sp-dash-sub" data-sp="cache-sub">Loading…</div>
+    <div class="sp-dash-last" data-sp="cache-last"></div>
+  </div>
+  <div class="sp-dash-block">
+    <div class="sp-dash-head"><b>Torrents</b><span data-sp="torrent-pct">—</span></div>
+    <div class="sp-dash-bar" data-sp="torrent-bar"><i></i><u></u></div>
+    <div class="sp-dash-sub" data-sp="torrent-sub"></div>
+    <div class="sp-dash-last" data-sp="torrent-last"></div>
+  </div>
+  <div class="sp-dash-block">
+    <div class="sp-dash-head"><b>Backup</b><span data-sp="backup-state"></span></div>
+    <div class="sp-dash-srcs" data-sp="backup-srcs"></div>
+    <div class="sp-dash-bar" data-sp="dest-bar"><i></i><u></u></div>
+    <div class="sp-dash-sub" data-sp="dest-sub"></div>
+  </div>
+  <div class="sp-dash-foot">
+    <button type="button" data-sp-action="backup-now">Back up now</button>
+    <button type="button" data-sp-action="archive-now">Archive torrents</button>
+    <button type="button" data-sp-action="maintenance">Run all</button>
+    <a class="button" href="/Settings/StoragePolicy#backups">Restore…</a>
+    <div class="sp-dash-msg" data-sp="msg" role="status" aria-live="polite"></div>
+  </div>
+</div>
+<form method="POST" action="/update.php" target="progressFrame" data-sp-action-form hidden>
+  <input type="hidden" name="csrf_token" value="__SP_CSRF__">
+  <input type="hidden" name="#command" value="/plugins/storage.policy/scripts/web-action.php">
+  <input type="hidden" name="#arg[1]" value="">
+</form>
+<script>
+(() => {
+  const root = document.getElementById('sp-dashboard-tile');
+  if (!root || root.dataset.spInitialized === '1') return;
+  root.dataset.spInitialized = '1';
+  const $ = (k) => root.querySelector(`[data-sp="${k}"]`);
+  const form = root.querySelector('[data-sp-action-form]');
+  const actionField = form.elements.namedItem('#arg[1]');
+  const buttons = [...root.querySelectorAll('[data-sp-action]')];
+  let timer = null, busy = false;
+
+  const ago = (t) => {
+    if (!t) return 'never';
+    const s = Math.floor(Date.now() / 1000) - t;
+    if (s < 90) return 'just now';
+    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+    if (s < 86400) return `${(s / 3600).toFixed(s < 36000 ? 1 : 0)} h ago`;
+    const d = s / 86400; return `${d < 10 ? d.toFixed(1) : Math.round(d)} days ago`;
+  };
+  const when = (t) => {
+    if (!t) return 'never';
+    const d = new Date(t * 1000), now = new Date();
+    const time = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+    if (d.toDateString() === now.toDateString()) return `today ${time}`;
+    return `${d.toLocaleDateString([], {day: '2-digit', month: '2-digit', year: 'numeric'})} ${time}`;
+  };
+  const size = (b) => {
+    if (typeof b !== 'number') return '—';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']; let i = 0;
+    while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
+    return `${b < 10 && i ? b.toFixed(2) : b < 100 && i ? b.toFixed(1) : Math.round(b)} ${u[i]}`;
+  };
+  const bar = (key, pct, mark, hotAtMark) => {
+    const el = $(`${key}-bar`);
+    el.style.visibility = Number.isInteger(pct) ? '' : 'hidden';
+    el.querySelector('i').style.width = Number.isInteger(pct) ? `${pct}%` : '0';
+    const u = el.querySelector('u'); u.hidden = mark === null; if (mark !== null) u.style.left = `${mark}%`;
+    el.classList.toggle('warm', Number.isInteger(pct) && mark !== null && pct >= mark && !hotAtMark);
+    el.classList.toggle('hot', Number.isInteger(pct) && mark !== null && pct >= mark && hotAtMark);
+  };
+  const last = (key, a, none) => {
+    const el = $(`${key}-last`);
+    el.classList.toggle('fail', !!(a && !a.ok));
+    el.textContent = a ? `Last: ${a.text} · ${when(a.at)}` : none;
+  };
+  const render = (s) => {
+    const c = s.cache, t = s.torrent, b = s.backup;
+    $('headline').textContent = s.enabled ? 'Automation on' : 'Automation off — manual only';
+    bar('cache', c.percent, c.threshold, false);
+    $('cache-pct').textContent = c.space ? `${size(c.space.used)} of ${size(c.space.size)} · ${c.percent}%` : '—';
+    $('cache-sub').textContent = !c.pool_found ? `pool "${c.pool}" not found` : !c.enabled ? `${c.pool} · policy off`
+      : `${c.pool} · mover ${c.mover_running ? 'running' : 'idle'} · starts at ${c.threshold}%${c.scheduler_disabled === false ? ' · Unraid schedule still on' : ''}`;
+    last('cache', c.last_action, 'No mover run recorded yet.');
+    bar('torrent', t.percent, t.emergency_percent, true);
+    $('torrent-pct').textContent = t.space ? `${size(t.space.used)} of ${size(t.space.size)} · ${t.percent}%` : '—';
+    $('torrent-sub').textContent = !t.pool_found ? `pool "${t.pool}" not found` : !t.enabled ? `${t.pool} · policy off`
+      : `${t.pool} · ${t.archive_running ? 'archiving now' : `${Number.isInteger(t.ready) ? t.ready : '—'} ready to archive`}${t.emergency ? ' · pool nearly full' : ''}`;
+    last('torrent', t.last_action, 'No archive run recorded yet.');
+    const srcs = $('backup-srcs'); srcs.textContent = '';
+    (b.sources || []).forEach((src) => {
+      const d = document.createElement('i'); d.className = `sp-dot ${src.failure ? 'bad' : src.last_success ? 'ok' : ''}`;
+      const n = document.createElement('span'); n.textContent = src.name;
+      const tm = document.createElement('time'); tm.textContent = when(src.last_success);
+      if (src.last_success) tm.dateTime = new Date(src.last_success * 1000).toISOString();
+      srcs.append(d, n, tm);
+      if (src.failure) { const e = document.createElement('span'); e.className = 'err'; e.textContent = `failing: ${src.failure.reason}`; srcs.append(e); }
+    });
+    const failing = (b.sources || []).filter((x) => x.failure).length;
+    $('backup-state').textContent = !b.enabled ? 'off' : b.running ? 'running now' : failing ? `${failing} failing` : 'all OK';
+    const ds = b.dest_space;
+    bar('dest', ds ? Math.round(ds.used * 100 / ds.size) : null, null, false);
+    $('dest-sub').textContent = ds ? `${b.dest_disk} (backup disk): ${size(ds.used)} used of ${size(ds.size)}, ${size(ds.free)} free` : (b.dest_root ? `backup folder ${b.dest_root}` : 'no backup folder set');
+    const alerts = s.alerts || [], a = $('alert');
+    const top = alerts.find((x) => x.level === 'bad') || alerts.find((x) => x.tab !== 'general');
+    if (top) { a.hidden = false; a.className = `sp-dash-alert ${top.level === 'bad' ? 'bad' : ''}`; a.textContent = top.title; } else a.hidden = true;
+  };
+  const schedule = () => { clearTimeout(timer); if (document.body.contains(root)) timer = setTimeout(refresh, 5000); };
+  const refresh = async () => {
+    if (busy || !document.body.contains(root)) return;
+    if (document.hidden) { schedule(); return; }
+    busy = true;
+    try {
+      const r = await fetch(`/plugins/storage.policy/scripts/dashboard-status.php?_=${Date.now()}`, {credentials: 'same-origin', cache: 'no-store'});
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const data = await r.json();
+      if (data && data.snapshot) render(data.snapshot);
+    } catch (_) { $('msg').textContent = 'Live status unavailable.'; }
+    finally { busy = false; schedule(); }
+  };
+  const labels = {'backup-now': 'Backup', 'archive-now': 'Torrent archive', 'maintenance': 'All policies'};
+  buttons.forEach((btn) => btn.addEventListener('click', () => {
+    buttons.forEach((x) => { x.disabled = true; });
+    actionField.value = btn.dataset.spAction;
+    $('msg').textContent = `${labels[btn.dataset.spAction]} started; progress is in the Storage Policy log.`;
+    form.submit();
+    clearTimeout(timer); setTimeout(refresh, 800);
+    setTimeout(() => buttons.forEach((x) => { x.disabled = false; }), 2000);
+  }));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); refresh(); } });
+  refresh();
+})();
+</script>
+</td></tr>
+</tbody>
+HTML;
+$tile = str_replace('__SP_CSRF__', $csrf, $tile);
+$mytiles[$pluginname]['column2'] = $tile;
+?>

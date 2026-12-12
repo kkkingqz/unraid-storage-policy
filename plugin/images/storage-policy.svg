@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+  <title id="title">Storage Policy</title>
+  <desc id="desc">Stacked storage disks with a policy check badge</desc>
+  <defs>
+    <linearGradient id="disk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef3f7"/>
+      <stop offset="1" stop-color="#9aa8b5"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6b7783"/>
+      <stop offset=".5" stop-color="#c9d2da"/>
+      <stop offset="1" stop-color="#6b7783"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#53606b" stroke-width="4" stroke-linejoin="round">
+    <path d="M20 31c0-9 19-16 43-16s43 7 43 16v18c0 9-19 16-43 16S20 58 20 49z" fill="url(#disk)"/>
+    <ellipse cx="63" cy="31" rx="43" ry="16" fill="#f6f9fb"/>
+    <path d="M20 49c0 9 19 16 43 16s43-7 43-16v19c0 9-19 16-43 16S20 77 20 68z" fill="url(#edge)"/>
+    <path d="M20 68c0 9 19 16 43 16s43-7 43-16v19c0 9-19 16-43 16S20 96 20 87z" fill="url(#disk)"/>
+  </g>
+  <g fill="#596773">
+    <circle cx="34" cy="48" r="3"/><circle cx="43" cy="51" r="3"/>
+    <circle cx="34" cy="67" r="3"/><circle cx="43" cy="70" r="3"/>
+    <circle cx="34" cy="86" r="3"/><circle cx="43" cy="89" r="3"/>
+  </g>
+  <circle cx="93" cy="91" r="27" fill="#3dbb61" stroke="#1f7d3b" stroke-width="4"/>
+  <path d="M80 91l9 9 17-21" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

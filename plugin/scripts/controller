@@ -1,0 +1,523 @@
+#!/bin/bash
+set -uo pipefail
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_DIR=$(cd "$SELF_DIR/.." && pwd)
+export SP_PLUGIN_DIR=${SP_PLUGIN_DIR:-$PLUGIN_DIR}
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/common.sh"
+sp_load_config || exit 2
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/unraid.sh"
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/state.sh"
+# shellcheck source=/dev/null
+source "$PLUGIN_DIR/lib/notify.sh"
+
+STATE_DIR=${STATE_DIR:-/boot/config/plugins/storage.policy/state}
+RUNTIME_DIR=${RUNTIME_DIR:-/var/tmp/storage.policy}
+TORRENT_ARRAY_EVENT_FILE=${TORRENT_ARRAY_EVENT_FILE:-$RUNTIME_DIR/torrent-array-event}
+LOG_FILE=${LOG_FILE:-$RUNTIME_DIR/storage-policy.log}
+LOCK_DIR=$SP_LOCK_DIR
+CONTROLLER_LOCK_FILE=${CONTROLLER_LOCK_FILE:-$LOCK_DIR/controller.lock}
+MANUAL_JOB_LOCK_FILE=${MANUAL_JOB_LOCK_FILE:-$LOCK_DIR/manual-job.lock}
+CACHE_POLICY_BIN=${CACHE_POLICY_BIN:-$PLUGIN_DIR/core/cache-policy.sh}
+TORRENT_POLICY_BIN=${TORRENT_POLICY_BIN:-$PLUGIN_DIR/core/torrent-policy.sh}
+BACKUP_POLICY_BIN=${BACKUP_POLICY_BIN:-$PLUGIN_DIR/core/backup-policy.sh}
+INSTALL_RESTIC_BIN=${INSTALL_RESTIC_BIN:-$PLUGIN_DIR/scripts/install-restic}
+sp_private_dir "$STATE_DIR" || exit 1
+sp_private_dir "$RUNTIME_DIR" || exit 1
+sp_private_dir "$LOCK_DIR" || exit 1
+
+action_log(){ printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true; logger -t storage.policy -- "$*" 2>/dev/null || true; }
+controller_lock(){ exec 8>"$CONTROLLER_LOCK_FILE" || return 1; flock -n 8; }
+# Backups can run for hours, so they hold their own lock instead of the controller
+# lock: cache and torrent checks keep running on every tick during a backup.
+backup_lock(){ exec 6>"$BACKUP_LOCK_FILE" || return 1; flock -n 6; }
+backup_lock_is_free(){ exec 5>"$BACKUP_LOCK_FILE" || return 1; if flock -n 5; then flock -u 5; exec 5>&-; return 0; fi; exec 5>&-; return 1; }
+# Timestamped copy of a job's output in storage-policy.log.
+controller_log_stream(){ local line; while IFS= read -r line; do printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line" >> "$LOG_FILE" 2>/dev/null || true; done; }
+# The native mover counts as active from the moment the cache policy starts it
+# (mover-job lock) until it exits. Logged once per mover run.
+controller_mover_active(){ mover_is_running || sp_lock_busy "$MOVER_JOB_LOCK_FILE"; }
+controller_mover_guard(){
+  controller_mover_active || return 1
+  [[ -e "$RUNTIME_DIR/mover-seen" ]] || action_log 'Mover active; deferring Storage Policy ARRAY jobs.'
+  : > "$RUNTIME_DIR/mover-seen"
+  return 0
+}
+# Set by the array "stopping" event (event/stopping), removed by "started" or once
+# the array is down. Honored for an hour at most, in case a stop never completes.
+ARRAY_STOPPING_FILE=${ARRAY_STOPPING_FILE:-$RUNTIME_DIR/array-stopping}
+ARRAY_STOPPING_MAX_SECONDS=${ARRAY_STOPPING_MAX_SECONDS:-3600}
+# How long the stopping event waits for interrupted jobs (Unraid waits for the event).
+ARRAY_STOP_WAIT_SECONDS=${ARRAY_STOP_WAIT_SECONDS:-90}
+controller_array_stopping(){
+  local t=0 now
+  [[ -r "$ARRAY_STOPPING_FILE" ]] || return 1
+  read -r t < "$ARRAY_STOPPING_FILE" || true
+  [[ "$t" =~ ^[0-9]+$ ]] || t=0
+  now=$(date +%s)
+  (( now >= t && now - t < ARRAY_STOPPING_MAX_SECONDS )) && return 0
+  rm -f -- "$ARRAY_STOPPING_FILE"
+  action_log 'Array stop did not complete within the expected time; scheduled Storage Policy checks resumed.'
+  return 1
+}
+controller_array_up(){ unraid_array_started && ! controller_array_stopping; }
+# Pools and ARRAY disks are unmounted while the array is stopped: scheduled work
+# pauses silently (state changes are logged once) and manual jobs refuse. From the
+# array "stopping" event on, nothing new is started either.
+controller_array_gate(){
+  if unraid_array_started; then
+    controller_array_stopping && return 1
+    if [[ -e "$RUNTIME_DIR/array-stopped" ]]; then rm -f -- "$RUNTIME_DIR/array-stopped"; action_log 'Array started; scheduled Storage Policy checks resumed.'; fi
+    return 0
+  fi
+  rm -f -- "$ARRAY_STOPPING_FILE"
+  if [[ ! -e "$RUNTIME_DIR/array-stopped" ]]; then : > "$RUNTIME_DIR/array-stopped"; action_log 'Array is not started; scheduled Storage Policy checks paused.'; fi
+  return 1
+}
+controller_manual_array_gate(){
+  unraid_array_started || { sp_die 'the array is not started'; return 3; }
+  controller_array_stopping && { sp_die 'the array is stopping'; return 3; }
+  return 0
+}
+# Torrent archive jobs (scheduled or manual) hold their own lock so that cache
+# and emergency checks keep running on every tick while payloads are copied.
+torrent_job_lock(){ exec {TORRENT_LOCK_FD}>"$TORRENT_JOB_LOCK_FILE" || return 1; flock -n "$TORRENT_LOCK_FD"; }
+# Emergency-paused torrents are resumed this many points below the threshold.
+TORRENT_RESUME_HYSTERESIS=${TORRENT_RESUME_HYSTERESIS:-5}
+TORRENT_EMERGENCY_PAUSED_FILE=${TORRENT_EMERGENCY_PAUSED_FILE:-$STATE_DIR/torrent-emergency-paused}
+# Cron fires once per interval when it divides the hour (update-cron): a tick
+# starting a few seconds earlier than the previous one must still count as due.
+CADENCE_SLACK_SECONDS=${CADENCE_SLACK_SECONDS:-30}
+cadence_seconds(){ local s=$(( $1 * 60 )); (( s > CADENCE_SLACK_SECONDS )) && s=$(( s - CADENCE_SLACK_SECONDS )); printf '%s\n' "$s"; }
+torrent_check_due(){ sp_bool_yes "${TORRENT_ENABLED:-yes}" || return 1; local interval; interval=$(cadence_seconds "${TORRENT_CHECK_INTERVAL_MINUTES:-5}"); sp_state_due "$RUNTIME_DIR/last-torrent-check" "$interval" "${1:-$(date +%s)}"; }
+
+controller_scheduled_tick() {
+  # A disabled plugin still resumes the torrents its emergency action paused.
+  sp_bool_yes "${ENABLED:-yes}" || [[ -s "$TORRENT_EMERGENCY_PAUSED_FILE" ]] || return 0
+  controller_lock || return 0
+  local now interval ready archive_rc=0 torrent_check_ok=1 torrent_pct
+  local backup_running=0 backup_force=0 archive_started=0
+  now=$(date +%s); interval=$(cadence_seconds "${CONTROLLER_INTERVAL_MINUTES:-5}")
+  sp_state_due "$RUNTIME_DIR/last-controller-tick" "$interval" "$now" || return 0
+  sp_state_write_atomic "$RUNTIME_DIR/last-controller-tick" "$now" || true
+
+  if ! sp_bool_yes "${ENABLED:-yes}"; then
+    controller_array_up && controller_torrent_release 'Storage Policy is disabled'
+    return 0
+  fi
+  controller_array_gate || return 0
+  if ! sp_bool_yes "${TORRENT_ENABLED:-yes}"; then
+    controller_torrent_release 'Torrent policy is disabled'
+  elif [[ "${TORRENT_EMERGENCY_ACTION:-pause-incomplete}" != pause-incomplete ]]; then
+    controller_torrent_release 'Emergency action no longer pauses torrents'
+  fi
+  local torrent_due=0
+  torrent_check_due "$now" && torrent_due=1
+
+  # The torrent-pool emergency does not touch the ARRAY: it is evaluated even
+  # while the mover runs.
+  if (( torrent_due == 1 )); then
+    if torrent_pct=$($TORRENT_POLICY_BIN pool-percent); then
+      [[ "$torrent_pct" =~ ^[0-9]+$ ]] || torrent_check_ok=0
+      if (( torrent_check_ok == 1 )); then
+        printf '%s\n' "$torrent_pct" > "$RUNTIME_DIR/last-torrent-percent"
+        if (( torrent_pct >= ${TORRENT_EMERGENCY_PERCENT:-85} )); then
+          printf '%s\n' "$torrent_pct" > "$RUNTIME_DIR/torrent-emergency"
+          action_log "Torrent pool emergency threshold reached: ${torrent_pct}%."
+          sp_notify warning 'Torrent pool nearly full' "Torrent pool usage is ${torrent_pct}%." torrent-pool-emergency
+          if [[ "${TORRENT_EMERGENCY_ACTION:-pause-incomplete}" == "pause-incomplete" ]] && ! "$TORRENT_POLICY_BIN" pause-incomplete; then
+            action_log 'Failed to pause one or more incomplete torrents during emergency handling.'
+            sp_notify alert 'Torrent emergency action failed' 'Could not pause all incomplete torrents.' torrent-emergency-action-failed
+            torrent_check_ok=0
+          fi
+        else
+          rm -f -- "$RUNTIME_DIR/torrent-emergency"
+          controller_torrent_resume "$torrent_pct"
+        fi
+      fi
+    else
+      torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-percent"
+      action_log 'Torrent pool cached usage unavailable; emergency threshold not evaluated.'
+      sp_notify warning 'Torrent pool state unavailable' 'Unraid cached pool usage could not be read.' torrent-pool-state-failed
+    fi
+  fi
+
+  controller_mover_guard && return 0
+  if [[ -e "$RUNTIME_DIR/mover-seen" ]]; then rm -f -- "$RUNTIME_DIR/mover-seen"; action_log 'Detected completed mover cycle.'; fi
+  if [[ -e "$TORRENT_ARRAY_EVENT_FILE" ]] && ! sp_lock_busy "$TORRENT_JOB_LOCK_FILE"; then rm -f -- "$TORRENT_ARRAY_EVENT_FILE"; action_log 'Detected published torrent archive since previous controller cycle.'; fi
+
+  if sp_bool_yes "${CACHE_ENABLED:-yes}"; then
+    if ! "$CACHE_POLICY_BIN" check; then action_log 'Cache policy check failed; cached usage remains unknown and will retry.'; sp_notify alert 'Cache policy failed' 'The cached pool threshold check failed.' cache-policy-failed; fi
+    # A mover started by the cache policy runs detached; ARRAY jobs wait for it.
+    controller_mover_guard && return 0
+  else
+    rm -f -- "$RUNTIME_DIR/mover-wanted"
+  fi
+
+  # One ARRAY writer at a time: an archive job and a backup do not run together.
+  # A backup past its maximum age goes before new archive jobs.
+  backup_lock_is_free || backup_running=1
+  if (( backup_running == 0 )) && sp_bool_yes "${BACKUP_ENABLED:-yes}" && "$BACKUP_POLICY_BIN" force-due "$now"; then backup_force=1; fi
+
+  if (( torrent_due == 1 )); then
+    if ready=$($TORRENT_POLICY_BIN ready-count); then
+      if [[ "$ready" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$ready" > "$RUNTIME_DIR/last-torrent-ready"
+        # The archive job runs detached; a mover waiting for it goes first.
+        if (( ready > 0 )) && ! sp_lock_busy "$TORRENT_JOB_LOCK_FILE" && [[ ! -e "$RUNTIME_DIR/mover-wanted" ]]; then
+          if (( backup_running == 1 || backup_force == 1 )); then
+            [[ -e "$RUNTIME_DIR/archive-deferred-backup" ]] || action_log "Torrent archive of $ready ready torrent(s) waits for the backup."
+            : > "$RUNTIME_DIR/archive-deferred-backup"
+          else
+            rm -f -- "$RUNTIME_DIR/archive-deferred-backup"
+            action_log "Starting torrent archive job for $ready ready torrent(s)."
+            controller_spawn_archive
+            archive_started=1
+          fi
+        fi
+      else torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-ready"; fi
+    else
+      torrent_check_ok=0; rm -f -- "$RUNTIME_DIR/last-torrent-ready"
+      action_log 'Torrent client state query failed; readiness remains unknown and will retry.'
+      sp_notify warning 'Torrent client state unavailable' 'Could not read torrent client state.' torrent-client-state-failed
+    fi
+    if (( torrent_check_ok == 1 )); then sp_state_write_atomic "$RUNTIME_DIR/last-torrent-check" "$now" || true; else archive_rc=1; fi
+  fi
+
+  if sp_bool_yes "${BACKUP_ENABLED:-yes}" && (( backup_running == 0 )); then
+    if (( archive_started == 1 )) || sp_lock_busy "$TORRENT_JOB_LOCK_FILE"; then
+      : # The backup waits for the archive job (one ARRAY writer at a time).
+    elif (( backup_force == 1 )); then
+      action_log 'Maximum backup age reached; starting backup.'
+      controller_spawn_backup
+    elif controller_backup_destination_awake && "$BACKUP_POLICY_BIN" event-due "$now"; then
+      action_log "Backup destination ${CONTROLLER_BACKUP_DEST:-ARRAY} is spinning and the minimum backup interval elapsed; starting backup."
+      controller_spawn_backup
+    fi
+  fi
+  return "$archive_rc"
+}
+
+# Opportunistic backups run while the disk they write to already spins, read from
+# Unraid's cached state (never a drive command). Btrfs: the array data disk of
+# BTRFS_BACKUP_ROOT; other backends write to a user share, any ARRAY disk counts.
+# Unknown state counts as asleep: MAX_BACKUP_AGE_HOURS still bounds the age.
+controller_backup_destination_awake(){
+  local disk rc
+  CONTROLLER_BACKUP_DEST=''
+  case "${BACKUP_BACKEND:-btrfs-send}" in
+    btrfs-send)
+      disk=$(unraid_array_data_disk_for_path "${BTRFS_BACKUP_ROOT:-}" 2>/dev/null) || return 1
+      CONTROLLER_BACKUP_DEST=$disk
+      unraid_disk_spun_down "$disk"; rc=$?
+      (( rc == 1 ))
+      ;;
+    *)
+      CONTROLLER_BACKUP_DEST=ARRAY
+      array_is_active_cached
+      ;;
+  esac
+}
+
+# Pool drained below the threshold minus the hysteresis: resume what the
+# emergency action paused.
+controller_torrent_resume(){
+  local pct=$1
+  (( pct < ${TORRENT_EMERGENCY_PERCENT:-85} - TORRENT_RESUME_HYSTERESIS )) || return 0
+  controller_torrent_release "Torrent pool at ${pct}%"
+}
+
+# Resumes the torrents recorded by the emergency action. Also used when the
+# plugin, the torrent policy or the pause action is switched off: nothing would
+# resume them later.
+controller_torrent_release(){
+  local reason=$1 resumed
+  [[ -s "$TORRENT_EMERGENCY_PAUSED_FILE" ]] || return 0
+  if resumed=$("$TORRENT_POLICY_BIN" resume-paused); then
+    action_log "${reason}: resumed ${resumed} torrent(s) paused by the emergency action."
+  else
+    action_log 'Failed to resume torrents paused by the emergency action; will retry.'
+    sp_notify warning 'Torrent resume failed' 'Torrents paused by the emergency action could not be resumed.' torrent-resume-failed
+  fi
+}
+
+controller_spawn_archive(){
+  setsid "$SELF_DIR/$(basename -- "$0")" archive-scheduled </dev/null >/dev/null 2>&1 8>&- &
+}
+
+# Detached scheduled archive: own lock, output in storage-policy.log, one Unraid
+# notification on failure. Waiting torrents (shared payload, free space) are not failures.
+controller_archive_scheduled(){
+  torrent_job_lock || return 0
+  controller_array_up || return 0
+  controller_mover_guard && return 0
+  local rc
+  controller_job_signals
+  # The log consumer does not hold the job lock: the array-stopping event signals
+  # only the job itself.
+  "$TORRENT_POLICY_BIN" archive-ready 2>&1 | controller_log_stream {TORRENT_LOCK_FD}>&-
+  rc=${PIPESTATUS[0]}
+  if (( rc != 0 )) && controller_array_stopping; then
+    action_log "Torrent archive job interrupted: the array is stopping (rc=$rc); it continues after the array starts."
+  elif (( rc != 0 )); then
+    action_log "Torrent archive job failed (rc=$rc)."
+    sp_notify alert 'Torrent archive failed' 'One or more ready torrents could not be archived; see storage-policy.log.' torrent-archive-failed
+  fi
+  return "$rc"
+}
+
+controller_spawn_backup(){
+  # fd 8 is the controller lock held by this tick; the backup must not inherit it.
+  setsid "$SELF_DIR/$(basename -- "$0")" backup-scheduled </dev/null >/dev/null 2>&1 8>&- &
+}
+
+# Detached scheduled backup: own lock, full output in storage-policy.log, key
+# events in syslog (from backup-policy), Unraid notification on failure.
+controller_backup_scheduled(){
+  backup_lock || return 0
+  controller_array_up || return 0
+  controller_mover_guard && return 0
+  local out rc summary
+  out=$(mktemp "$RUNTIME_DIR/backup-run.XXXXXX") || return 1
+  controller_job_signals
+  "$BACKUP_POLICY_BIN" run 2>&1 | tee -- "$out" 6>&- | controller_log_stream 6>&-
+  rc=${PIPESTATUS[0]}
+  controller_backup_keep_log "$out" "$rc" scheduled
+  if (( rc != 0 )) && controller_array_stopping; then
+    action_log "Scheduled backup interrupted: the array is stopping (rc=$rc); it runs again when due after the array starts."
+  elif (( rc != 0 )); then
+    summary=$(grep -E 'storage\.policy: backup (failed|finished with errors|[^ ]+: FAILED)' "$out" | tail -n1 | sed 's/^storage\.policy: //')
+    action_log "Scheduled backup failed (rc=$rc)."
+    sp_notify alert 'Backup failed' "${summary:-Storage Policy backup failed; see storage-policy.log}" backup-failed
+  fi
+  rm -f -- "$out"
+  return "$rc"
+}
+
+controller_manual_lock(){ if ! controller_lock; then sp_die 'controller is busy with another maintenance job'; return 4; fi; }
+controller_archive_now(){ controller_manual_array_gate || return $?; torrent_job_lock || { sp_die 'a torrent archive job is already running'; return 4; }; controller_mover_guard && { sp_die 'mover is active; archive deferred'; return 3; }; controller_job_signals; TORRENT_RETRY_FAILED=yes "$TORRENT_POLICY_BIN" archive-ready; }
+controller_backup_manual_lock(){ if ! backup_lock; then sp_die 'a backup job is already running'; return 4; fi; }
+controller_backup_now(){
+  sp_bool_yes "${BACKUP_ENABLED:-yes}" || { sp_die 'the backup policy is disabled (Settings -> Backup -> Backup policy); nothing was backed up'; return 2; }
+  controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_mover_guard && { sp_die 'mover is active; backup deferred'; return 3; }
+  controller_job_signals
+  local out rc
+  out=$(mktemp "$RUNTIME_DIR/backup-run.XXXXXX") || return 1
+  "$BACKUP_POLICY_BIN" run-force 2>&1 | tee -- "$out" 6>&-
+  rc=${PIPESTATUS[0]}
+  controller_backup_keep_log "$out" "$rc" manual
+  rm -f -- "$out"
+  return "$rc"
+}
+# The runtime log lives in RAM; the output of the last backup run (and of the
+# last failed one) is kept on flash so the cause of a failure survives a reboot.
+SP_PERSISTENT_LOG_DIR=${SP_PERSISTENT_LOG_DIR:-$(dirname -- "$STATE_DIR")/logs}
+controller_backup_keep_log(){
+  local out=$1 rc=$2 kind=$3 tmp file
+  [[ -r "$out" ]] || return 0
+  sp_private_dir "$SP_PERSISTENT_LOG_DIR" || return 0
+  tmp="$SP_PERSISTENT_LOG_DIR/.last-backup.tmp.$$"
+  { printf '# %s backup finished %s rc=%s\n' "$kind" "$(date '+%Y-%m-%d %H:%M:%S')" "$rc"; tail -n 2000 -- "$out"; } > "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 0; }
+  if (( rc != 0 )); then cp -f -- "$tmp" "$SP_PERSISTENT_LOG_DIR/last-failed-backup.log" 2>/dev/null || true; fi
+  mv -f -- "$tmp" "$SP_PERSISTENT_LOG_DIR/last-backup.log" 2>/dev/null || rm -f -- "$tmp"
+}
+controller_prune_now(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_mover_guard && { sp_die 'mover is active; prune deferred'; return 3; }; controller_job_signals; "$BACKUP_POLICY_BIN" prune-now; }
+controller_list_backups(){ controller_manual_array_gate || return $?; "$BACKUP_POLICY_BIN" list-backups; }
+controller_delete_generation(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; "$BACKUP_POLICY_BIN" delete-generation "$@"; }
+# Restore holds the backup lock: no backup or clean-up changes the backups
+# while they are read, and an array stop interrupts it like a backup.
+controller_restore(){
+  controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_job_signals
+  local out rc
+  out=$(mktemp "$RUNTIME_DIR/restore-run.XXXXXX") || return 1
+  "$BACKUP_POLICY_BIN" restore "$@" 2>&1 | tee -- "$out" 6>&-
+  rc=${PIPESTATUS[0]}
+  if sp_private_dir "$SP_PERSISTENT_LOG_DIR"; then
+    { printf '# restore finished %s rc=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc"; tail -n 500 -- "$out"; } > "$SP_PERSISTENT_LOG_DIR/last-restore.log" 2>/dev/null || true
+  fi
+  rm -f -- "$out"
+  if (( rc == 0 )); then sp_notify normal 'Restore finished' "Backup $1/$2 restored to $3${4:+ (only $4)}." restore-finished
+  else sp_notify alert 'Restore failed' "Restoring $1/$2 to $3 failed; see the Storage Policy log." restore-failed; fi
+  return "$rc"
+}
+controller_init_target(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_mover_guard && { sp_die 'mover is active; backup target init deferred'; return 3; }; "$BACKUP_POLICY_BIN" init-target; }
+controller_check_target(){ controller_manual_array_gate || return $?; controller_backup_manual_lock || return $?; controller_mover_guard && { sp_die 'mover is active; backup target check deferred'; return 3; }; "$BACKUP_POLICY_BIN" check-target; }
+controller_init_repository(){ controller_init_target; }
+controller_check_repository(){ controller_check_target; }
+controller_install_restic(){ sp_bool_yes "${SP_RESTIC_AVAILABLE:-no}" || { sp_die 'the restic backend is disabled in this version'; return 2; }; controller_manual_lock || return $?; "$INSTALL_RESTIC_BIN"; }
+# Maintenance runs its steps one after another under each step's own lock (the
+# manual-job lock keeps it exclusive among manual jobs). It does not hold the
+# controller lock, so scheduled ticks and the torrent-pool emergency check keep
+# running during a long mover, archive or backup step. A step already being done
+# by a scheduled job is left to that job.
+controller_maintenance_now(){
+  controller_manual_array_gate || return $?
+  controller_mover_guard && { sp_die 'mover is active; maintenance deferred'; return 3; }
+  local rc=0
+  controller_job_signals
+  if sp_bool_yes "${CACHE_ENABLED:-yes}"; then
+    "$CACHE_POLICY_BIN" run || rc=1
+  fi
+  controller_mover_guard && return "$rc"
+  controller_manual_array_gate || return $?
+  if sp_bool_yes "${TORRENT_ENABLED:-yes}"; then
+    if torrent_job_lock; then
+      "$TORRENT_POLICY_BIN" archive-ready || rc=1
+      exec {TORRENT_LOCK_FD}>&-
+    else
+      printf 'storage.policy: a torrent archive job is already running; maintenance leaves the archive to it\n' >&2
+    fi
+  fi
+  controller_manual_array_gate || return $?
+  if sp_bool_yes "${BACKUP_ENABLED:-yes}"; then
+    if backup_lock; then
+      local out brc
+      out=$(mktemp "$RUNTIME_DIR/backup-run.XXXXXX") || out=/dev/null
+      "$BACKUP_POLICY_BIN" run 2>&1 | tee -- "$out" 6>&-
+      brc=${PIPESTATUS[0]}
+      (( brc == 0 )) || rc=1
+      [[ "$out" == /dev/null ]] || { controller_backup_keep_log "$out" "$brc" maintenance; rm -f -- "$out"; }
+      exec 6>&-
+    else
+      printf 'storage.policy: a backup job is already running; maintenance leaves the backup to it\n' >&2
+    fi
+  fi
+  return "$rc"
+}
+
+# Jobs holding the torrent-job or backup lock are interrupted on array stop by
+# SIGTERM to every process holding that lock. The controller itself survives it
+# (the trap is reset in the commands it runs) to log the interruption.
+controller_job_signals(){ trap ':' TERM; }
+
+# Array "stopping" event: nothing new starts from now on; running archive and
+# backup jobs are interrupted (both resume safely: transactional copies and
+# markers) so that they do not keep ARRAY files open and block the unmount.
+controller_array_stopping_event(){
+  local lock target pid waited=0
+  local -a pids=()
+  date +%s > "$ARRAY_STOPPING_FILE"
+  for lock in "$TORRENT_JOB_LOCK_FILE" "$BACKUP_LOCK_FILE"; do
+    sp_lock_busy "$lock" || continue
+    target=$(readlink -f -- "$lock") || continue
+    # One find over /proc/*/fd (a readlink per descriptor took 20+ s on a host
+    # with Docker and VMs: the job had often finished before it was signalled).
+    while IFS= read -r pid; do
+      [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] && pids+=("$pid")
+    done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$target" 2>/dev/null | cut -d/ -f3 | sort -u)
+  done
+  (( ${#pids[@]} > 0 )) || return 0
+  action_log 'Array stopping: interrupting the running torrent archive/backup job; it continues after the array starts.'
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+  while sp_lock_busy "$TORRENT_JOB_LOCK_FILE" || sp_lock_busy "$BACKUP_LOCK_FILE"; do
+    if (( waited >= ARRAY_STOP_WAIT_SECONDS * 10 )); then
+      action_log "Array stopping: a Storage Policy job is still finishing after ${ARRAY_STOP_WAIT_SECONDS}s; the array stop waits for it."
+      return 1
+    fi
+    sleep 0.1; waited=$((waited+1))
+  done
+  return 0
+}
+
+manual_job_lock_is_free(){ exec 7>"$MANUAL_JOB_LOCK_FILE" || return 1; if flock -n 7; then flock -u 7; exec 7>&-; return 0; fi; exec 7>&-; return 1; }
+
+controller_backup_configured() {
+  sp_bool_yes "${BACKUP_ENABLED:-yes}" || return 1
+  [[ -n "${BACKUP_SOURCES:-}" ]] || return 1
+  case "${BACKUP_BACKEND:-btrfs-send}" in
+    btrfs-send) [[ -n "${BTRFS_BACKUP_ROOT:-}" ]] ;;
+    restic) [[ -n "${RESTIC_REPOSITORY:-}" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+controller_status() {
+  local plugin_enabled=false backup_configured=false array_state_relevant=false
+  local mover=false mover_schedule_disabled=null array_active=null cache_percent=null torrent_percent=null torrent_emergency=false backup_age=null ready=null job_stale=false
+  local cache_relevant=false last_backup=0 now backup_running=false archive_running=false
+
+  sp_bool_yes "${ENABLED:-yes}" && plugin_enabled=true
+  controller_backup_configured && backup_configured=true
+
+  controller_mover_active && mover=true
+  if schedule=$(unraid_mover_schedule_state 2>/dev/null); then
+    [[ "$schedule" == disabled ]] && mover_schedule_disabled=true || mover_schedule_disabled=false
+  fi
+
+  if [[ -r "$RUNTIME_DIR/last-cache-percent" ]]; then
+    read -r cache_percent < "$RUNTIME_DIR/last-cache-percent" || cache_percent=null
+    [[ "$cache_percent" =~ ^[0-9]+$ ]] || cache_percent=null
+  fi
+  if [[ -r "$RUNTIME_DIR/last-torrent-percent" ]]; then
+    read -r torrent_percent < "$RUNTIME_DIR/last-torrent-percent" || torrent_percent=null
+    [[ "$torrent_percent" =~ ^[0-9]+$ ]] || torrent_percent=null
+  fi
+  [[ -e "$RUNTIME_DIR/torrent-emergency" ]] && torrent_emergency=true
+  if [[ -r "$RUNTIME_DIR/last-torrent-ready" ]]; then
+    read -r ready < "$RUNTIME_DIR/last-torrent-ready" || ready=null
+    [[ "$ready" =~ ^[0-9]+$ ]] || ready=null
+  fi
+
+  if sp_bool_yes "${CACHE_ENABLED:-yes}" && [[ -n "${CACHE_POOL:-}" && "$cache_percent" != null ]]; then
+    cache_relevant=true
+  fi
+  if [[ "$plugin_enabled" == true && "$cache_relevant" == true ]]; then
+    array_state_relevant=true
+    if unraid_disks_ini_path >/dev/null 2>&1; then
+      array_active=false
+      array_is_active_cached && array_active=true
+    fi
+  fi
+
+  if [[ "$backup_configured" == true ]]; then
+    last_backup=$(sp_state_read_epoch "$STATE_DIR/last-backup-epoch")
+    now=$(date +%s)
+    if (( last_backup > 0 && now >= last_backup )); then
+      backup_age=$((now-last_backup))
+    fi
+  fi
+
+  backup_lock_is_free || backup_running=true
+  sp_lock_busy "$TORRENT_JOB_LOCK_FILE" && archive_running=true
+
+  if [[ -r "$RUNTIME_DIR/manual-job.json" ]] && grep -Fq '"state":"running"' "$RUNTIME_DIR/manual-job.json" 2>/dev/null && manual_job_lock_is_free; then
+    job_stale=true
+  fi
+
+  PLUGIN_ENABLED="$plugin_enabled" BACKUP_CONFIGURED="$backup_configured" ARRAY_STATE_RELEVANT="$array_state_relevant" \
+  MOVER="$mover" MOVER_SCHEDULE_DISABLED="$mover_schedule_disabled" ARRAY="$array_active" CACHE="$cache_percent" \
+  TORRENT_PERCENT="$torrent_percent" TORRENT_EMERGENCY="$torrent_emergency" AGE="$backup_age" READY="$ready" \
+  BACKUP_RUNNING="$backup_running" ARCHIVE_RUNNING="$archive_running" JOBSTALE="$job_stale" JOBFILE="$RUNTIME_DIR/manual-job.json" "$PHP_BIN" -r '
+    $num=fn($v)=>$v==="null"?null:(int)$v;
+    $bool=fn($v)=>$v==="null"?null:($v==="true");
+    $job=null; $raw=@file_get_contents(getenv("JOBFILE"));
+    if($raw!==false){$decoded=json_decode($raw,true);if(is_array($decoded)){$job=$decoded;if(getenv("JOBSTALE")==="true"&&($job["state"]??"")==="running")$job["state"]="stale";}}
+    $ms=$bool(getenv("MOVER_SCHEDULE_DISABLED"));
+    echo json_encode([
+      "controller"=>"idle",
+      "plugin_enabled"=>getenv("PLUGIN_ENABLED")==="true",
+      "backup_configured"=>getenv("BACKUP_CONFIGURED")==="true",
+      "array_state_relevant"=>getenv("ARRAY_STATE_RELEVANT")==="true",
+      "mover_running"=>getenv("MOVER")==="true",
+      "mover_schedule_disabled"=>$ms,
+      "array_active_cached"=>$bool(getenv("ARRAY")),
+      "cache_percent"=>$num(getenv("CACHE")),
+      "torrent_pool_percent"=>$num(getenv("TORRENT_PERCENT")),
+      "torrent_emergency"=>getenv("TORRENT_EMERGENCY")==="true",
+      "backup_age_seconds"=>$num(getenv("AGE")),
+      "backup_running"=>getenv("BACKUP_RUNNING")==="true",
+      "torrent_archive_running"=>getenv("ARCHIVE_RUNNING")==="true",
+      "torrent_ready_count"=>$num(getenv("READY")),
+      "manual_job"=>$job
+    ],JSON_UNESCAPED_SLASHES),"\n";'
+}
+
+case "${1:-tick}" in
+  tick) controller_scheduled_tick;; backup-scheduled) controller_backup_scheduled;; archive-scheduled) controller_archive_scheduled;; maintenance) controller_maintenance_now;; archive-now) controller_archive_now;; backup-now) controller_backup_now;; prune-now) controller_prune_now;;
+  array-stopping) controller_array_stopping_event;;
+  list-backups) controller_list_backups;; delete-generation) shift; controller_delete_generation "$@";; restore) shift; controller_restore "$@";;
+  init-target) controller_init_target;; check-target) controller_check_target;; init-repository) controller_init_repository;; check-repository) controller_check_repository;; install-restic) controller_install_restic;; status) controller_status;;
+  *) sp_die "usage: $0 [tick|backup-scheduled|archive-scheduled|array-stopping|maintenance|archive-now|backup-now|prune-now|init-target|check-target|init-repository|check-repository|install-restic|status]"; exit 2;;
+esac

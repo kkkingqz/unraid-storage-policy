@@ -1,0 +1,12 @@
+#!/bin/bash
+# The array is up again: scheduled Storage Policy jobs may start (see event/stopping).
+rm -f -- "${RUNTIME_DIR:-/var/tmp/storage.policy}/array-stopping"
+# Re-apply the persistent plugin cron after ARRAY start. This is idempotent.
+if [[ -x /usr/local/sbin/update_cron ]]; then
+  /usr/local/sbin/update_cron >/dev/null 2>&1 || true
+fi
+# update_cron only picks up storage.policy.cron when the plugin file is named
+# storage.policy.plg; say so instead of silently never running scheduled ticks.
+if [[ -d /var/log/plugins && ! -e /var/log/plugins/storage.policy.plg && ! -L /var/log/plugins/storage.policy.plg ]]; then
+  logger -t storage.policy 'plugin file is not storage.policy.plg: scheduled controller ticks are not in cron; reinstall from storage.policy.plg' 2>/dev/null || true
+fi
