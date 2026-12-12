@@ -44,6 +44,10 @@ UNRAID_HOST=root@tower tools/run-tests.sh backup     # one section
 
 The suite works in `/tmp/sp-test` only. It covers the cache policy (threshold, stuck pool, deferral during backups), torrent archiving (ratio/age, categories, cross-seed, overlapping downloads, name collisions, copy verification), the qBittorrent and Deluge adapters, the emergency pause/resume, the controller tick, and Btrfs backups on loop devices: full and incremental runs, large xattr changes, nested and swap subvolumes, one failing source not blocking others, recovery after an interrupted run and an array stop, retention, deletion and restore to the same disk, another Btrfs filesystem and XFS.
 
+## License
+
+[MIT](LICENSE).
+
 ## Safety
 
 The plugin moves and deletes real data. Before turning on automation (General → Automation), run each part by hand once: `Back up now`, `Archive ready torrents` on a test torrent, and a restore into a new folder. Restore never overwrites existing data, and the backup that the next incremental run depends on cannot be deleted.
