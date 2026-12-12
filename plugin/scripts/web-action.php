@@ -42,12 +42,14 @@ function web_log($runtimeDir, $message) {
     @file_put_contents(rtrim($runtimeDir, '/').'/storage-policy.log', $line, FILE_APPEND | LOCK_EX);
 }
 
-function web_emit_line($runtimeDir, $action, $requestId, $message, $stderr = false) {
+// Shows a line of an action's output on the page (stdout and the request
+// transcript); with $log also in storage-policy.log.
+function web_emit_line($runtimeDir, $action, $requestId, $message, $stderr = false, $log = true) {
     $line = rtrim((string)$message, "\r\n");
     $stream = $stderr ? STDERR : STDOUT;
     fwrite($stream, $line."\n");
     if ($requestId !== '') sp_action_status_append_log($requestId, $line."\n");
-    web_log($runtimeDir, "web action $action: $line");
+    if ($log) web_log($runtimeDir, "web action $action: $line");
     if (function_exists('ob_flush')) @ob_flush();
     @flush();
 }
@@ -77,11 +79,11 @@ function web_status_begin($requestId, $action, $runtimeDir) {
         fwrite(STDERR, "Storage Policy ERROR: could not update action status\n");
         return false;
     }
-    web_log($runtimeDir, "web action $action started request=$requestId");
+    web_log($runtimeDir, "web action $action started");
     return true;
 }
 
-function web_status_finish($requestId, $state, $rc, $message, $runtimeDir, $action) {
+function web_status_finish($requestId, $state, $rc, $message, $runtimeDir, $action, $label = '') {
     if ($requestId !== '') {
         if (!sp_action_status_update($requestId, [
             'state' => $state,
@@ -92,9 +94,10 @@ function web_status_finish($requestId, $state, $rc, $message, $runtimeDir, $acti
             web_log($runtimeDir, "web action $action warning: could not finalize request status id=$requestId");
         }
     }
-    if ($state === 'queued') web_log($runtimeDir, "web action $action queued request=$requestId");
-    elseif ($state === 'success') web_log($runtimeDir, "web action $action succeeded request=$requestId");
-    else web_log($runtimeDir, "web action $action failed rc=$rc request=$requestId");
+    // A queued background job logs its own start and result (job-runner).
+    if ($state === 'queued') return;
+    elseif ($state === 'success') web_log($runtimeDir, "web action $action: ".($label !== '' ? "$label succeeded" : 'succeeded'));
+    else web_log($runtimeDir, "web action $action: ".($label !== '' ? "$label failed" : 'failed')." (rc=$rc)");
 }
 
 function run_cmd_visible($bin, array $args, $runtimeDir, $action, $successLabel, $requestId) {
@@ -118,20 +121,27 @@ function run_cmd_visible($bin, array $args, $runtimeDir, $action, $successLabel,
         web_status_finish($requestId, 'error', 1, $msg, $runtimeDir, $action);
         return 1;
     }
+    // The full output is shown on the page; the log keeps the result, and on
+    // failure the lines that say why.
+    $lines = [];
     while (($line = fgets($pipes[1])) !== false) {
-        web_emit_line($runtimeDir, $action, $requestId, $line);
+        web_emit_line($runtimeDir, $action, $requestId, $line, false, false);
+        $line = rtrim($line, "\r\n");
+        if (trim($line) !== '') $lines[] = $line;
     }
     fclose($pipes[1]);
     $rc = proc_close($proc);
     if ($rc === 0) {
         $msg = "Storage Policy: $successLabel succeeded.";
-        web_emit_line($runtimeDir, $action, $requestId, $msg);
-        web_status_finish($requestId, 'success', 0, $msg, $runtimeDir, $action);
+        web_emit_line($runtimeDir, $action, $requestId, $msg, false, false);
+        web_status_finish($requestId, 'success', 0, $msg, $runtimeDir, $action, $successLabel);
         return 0;
     }
+    $why = array_values(array_filter($lines, fn($l) => preg_match('/\b(ERROR|FAIL|failed|refus|cannot|not found|invalid|missing|unsafe)/i', $l)));
+    foreach (array_slice($why ?: $lines, -5) as $l) web_log($runtimeDir, "web action $action: $l");
     $msg = "Storage Policy ERROR: $successLabel failed (rc=$rc).";
-    web_emit_line($runtimeDir, $action, $requestId, $msg);
-    web_status_finish($requestId, 'error', $rc, $msg, $runtimeDir, $action);
+    web_emit_line($runtimeDir, $action, $requestId, $msg, false, false);
+    web_status_finish($requestId, 'error', $rc, $msg, $runtimeDir, $action, $successLabel);
     return $rc;
 }
 
@@ -204,13 +214,13 @@ function run_background($runner, $action, $runtimeDir, $requestId, array $extra 
     }
     if ($state==='started') {
         $msg = "Storage Policy job $action started (PID $pid). Check Status/Log for progress.";
-        web_emit_line($runtimeDir, $action, $requestId, $msg);
+        web_emit_line($runtimeDir, $action, $requestId, $msg, false, false);
         web_status_finish($requestId, 'queued', 0, $msg, $runtimeDir, $action);
         return 0;
     }
     if (is_dir('/proc/'.$pid)) {
         $msg = "Storage Policy job $action started (PID $pid; startup acknowledgement pending). Check Status/Log for progress.";
-        web_emit_line($runtimeDir, $action, $requestId, $msg);
+        web_emit_line($runtimeDir, $action, $requestId, $msg, false, false);
         web_status_finish($requestId, 'queued', 0, $msg, $runtimeDir, $action);
         return 0;
     }
@@ -237,8 +247,8 @@ switch ($action) {
             if ($cronRc !== 0) web_emit_line($runtimeDir, $action, $requestId, 'Storage Policy WARNING: controller cron schedule was not updated.');
         }
         $msg = 'Storage Policy settings saved. New settings will be evaluated on the next cron tick.';
-        web_emit_line($runtimeDir, $action, $requestId, $msg);
-        web_status_finish($requestId, 'success', 0, $msg, $runtimeDir, $action);
+        web_emit_line($runtimeDir, $action, $requestId, $msg, false, false);
+        web_status_finish($requestId, 'success', 0, $msg, $runtimeDir, $action, 'Saving settings');
         exit(0);
     case 'maintenance': exit(run_background($jobRunner, 'maintenance', $runtimeDir, $requestId));
     case 'archive-now':

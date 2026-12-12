@@ -380,6 +380,19 @@ EOF
   check "after interruption: next backup rc 0" test "$rc" = 0 || tail -n 15 "$T/bk.out" | sed 's/^/        out| /'
   check "after interruption: big2 present" cmp -s "$T/mnt/pool/share/big2.bin" "$T/mnt/disk1/backup/p1/$(newest_gen p1)/root/share/big2.bin"
   check "after interruption: no leftover staging" test -z "$(ls "$T/mnt/disk1/backup/.storage-policy/incoming")"
+  # ---- page actions: full output on the page, only the result in the log --
+  n0=$(wc -l < "$T/rt/storage-policy.log"); rid=$(cat /proc/sys/kernel/random/uuid)
+  SP_ACTION_STATUS_DIR=$T/actions SP_RUNTIME_DIR=$T/rt SP_LOCK_DIR=$T/lock SP_BACKUP_POLICY_BIN=$P/core/backup-policy.sh php -d auto_prepend_file= "$P/scripts/web-action.php" validate-backup "$rid" > "$T/web.out" 2>&1
+  new=$(tail -n +$((n0+1)) "$T/rt/storage-policy.log")
+  check "check button: 2 log lines (started, result)" test "$(grep -c . <<< "$new")" = 2
+  check "check button: result line names the check" grep -q 'Backup source validation succeeded' <<< "$new"
+  check "check button: full output still on the page" bash -c "grep -q 'validation=OK' '$T/web.out' && grep -rq 'validation=OK' '$T/actions'"
+  n0=$(wc -l < "$T/rt/storage-policy.log"); rid=$(cat /proc/sys/kernel/random/uuid)
+  SP_ACTION_STATUS_DIR=$T/actions SP_RUNTIME_DIR=$T/rt SP_LOCK_DIR=$T/lock SP_CONTROLLER_BIN=$P/scripts/controller php -d auto_prepend_file= "$P/scripts/web-action.php" delete-backup "$rid" p1 "$(newest_gen p1)" > "$T/web.out" 2>&1
+  new=$(tail -n +$((n0+1)) "$T/rt/storage-policy.log")
+  check "failed check: reason kept in the log" grep -q 'base of the next incremental' <<< "$new"
+  check "failed check: short (at most 7 lines)" test "$(grep -c . <<< "$new")" -le 7
+
   # ---- list / delete / restore ------------------------------------------
   out=$("$P/scripts/controller" list-backups --json 2>"$T/err"); rc=$?
   check "list-backups: rc 0" test "$rc" = 0

@@ -1,5 +1,8 @@
 # Changelog
 
+### 2026.12.12.6
+- Buttons on the settings page and the Dashboard log two lines (started, result) instead of their whole output; the full output is still shown on the page. A failed check also logs the lines that say why (at most five). Apply and background jobs no longer log the request id or "queued" lines.
+
 ### 2026.12.12.5
 - Quiet log in normal operation: a lasting condition (torrent pool over the emergency limit, torrent client unreachable, pool usage unavailable, cache check failing, pausing or resuming torrents failing) is logged and notified once when it starts and once when it ends, instead of on every check (every 5 minutes for torrents) and every 30 minutes as a notification.
 - Backups and restores no longer write a line per subvolume ("At subvol ...", "At snapshot ...") to the log; btrfs errors are still logged.
